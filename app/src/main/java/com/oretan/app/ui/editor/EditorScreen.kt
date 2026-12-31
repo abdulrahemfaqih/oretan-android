@@ -1,0 +1,1130 @@
+package com.oretan.app.ui.editor
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Redo
+import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.outlined.AutoFixHigh
+import androidx.compose.material.icons.outlined.BorderColor
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.GridOn
+import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.NoteAdd
+import androidx.compose.material.icons.outlined.PictureAsPdf
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.UnfoldMore
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.oretan.app.data.PaperStyle
+import com.oretan.app.ink.BrushPalette
+import com.oretan.app.ink.CanvasViewport
+import com.oretan.app.ink.PageMetrics
+import com.oretan.app.ink.ToolConfig
+import com.oretan.app.ink.ToolMode
+import com.oretan.app.ui.theme.OretanColors
+import kotlin.math.roundToInt
+
+private enum class ActivePopover {
+    NONE,
+    PEN,
+    HIGHLIGHTER,
+    ERASER,
+}
+
+@Composable
+fun EditorScreen(
+    viewModel: EditorViewModel,
+    onNavigateBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val activeBrush by viewModel.activeBrush.collectAsStateWithLifecycle()
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    var viewport by remember { mutableStateOf(CanvasViewport()) }
+    var activePopover by remember { mutableStateOf(ActivePopover.NONE) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var showPaperStyleDialog by remember { mutableStateOf(false) }
+    var isDraggingScrollHandle by remember { mutableStateOf(false) }
+
+    val handleExit = {
+        viewModel.saveNow(showToast = false) {
+            onNavigateBack()
+        }
+    }
+
+    BackHandler(onBack = handleExit)
+
+    LaunchedEffect(Unit) {
+        viewModel.events.collect { event ->
+            when (event) {
+                is EditorEvent.ShowMessage -> {
+                    snackbarHostState.showSnackbar(event.message)
+                }
+                is EditorEvent.ScrollToPage -> {
+                    val targetWorldY = PageMetrics.pageTopWorld(event.pageIndex)
+                    val targetScroll = (targetWorldY * viewport.effectiveScale)
+                        .coerceIn(0f, viewport.maxScrollYPx(uiState.pages.size))
+                    viewport = viewport.copy(scrollYPx = targetScroll).clamped(uiState.pages.size)
+                }
+            }
+        }
+    }
+
+    val currentPageIndex = remember(viewport, uiState.pages.size) {
+        viewport.currentVisiblePageIndex(uiState.pages.size)
+    }
+
+    Scaffold(
+        containerColor = OretanColors.CanvasBackdrop,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        snackbarHost = {
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .navigationBarsPadding()
+                    .padding(bottom = 86.dp),
+            )
+        },
+        topBar = {
+            EditorTopBar(
+                title = uiState.title,
+                isSaving = uiState.isSaving || uiState.isExporting,
+                onBackClick = handleExit,
+                onTitleClick = { showRenameDialog = true },
+                onSaveClick = { viewModel.saveNow(showToast = true) },
+                showMenu = showOverflowMenu,
+                onMenuToggle = { showOverflowMenu = it },
+                canDeletePage = uiState.pages.size > 1,
+                onAddBlankPage = {
+                    showOverflowMenu = false
+                    viewModel.addBlankPage()
+                },
+                onPaperStyleClick = {
+                    showOverflowMenu = false
+                    showPaperStyleDialog = true
+                },
+                onSaveCopyClick = {
+                    showOverflowMenu = false
+                    viewModel.saveAsCopy()
+                },
+                onExportPdf = {
+                    showOverflowMenu = false
+                    viewModel.exportPdf(context)
+                },
+                onExportCurrentPagePng = {
+                    showOverflowMenu = false
+                    viewModel.exportPng(context, pageIndex = currentPageIndex)
+                },
+                onExportAllPng = {
+                    showOverflowMenu = false
+                    viewModel.exportPng(context, pageIndex = null)
+                },
+                onClearCurrentPage = {
+                    showOverflowMenu = false
+                    viewModel.clearPage(currentPageIndex)
+                },
+                onDeleteCurrentPage = {
+                    showOverflowMenu = false
+                    viewModel.deletePage(currentPageIndex)
+                },
+            )
+        },
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+        ) {
+            if (uiState.isLoading) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = OretanColors.PillLight)
+                }
+            } else {
+                // Main multi-page Jetpack Ink canvas
+                MultiPageInkCanvas(
+                    pages = uiState.pages,
+                    viewport = viewport,
+                    onViewportChange = { viewport = it },
+                    currentBrush = activeBrush,
+                    onGetNextBrush = { viewModel.getCurrentBrush() },
+                    isEraserMode = uiState.toolConfig.activeTool == ToolMode.ERASER,
+                    eraserRadiusWorld = uiState.toolConfig.eraserRadius,
+                    isInkHidden = uiState.isInkHidden,
+                    onStrokesAdded = { viewModel.onStrokesAdded(it) },
+                    onEraseStart = { x, y -> viewModel.startErase(x, y) },
+                    onEraseMove = { x, y -> viewModel.eraseAt(x, y) },
+                    onEraseEnd = { viewModel.endErase() },
+                    onCanvasInteraction = {
+                        if (activePopover != ActivePopover.NONE) {
+                            activePopover = ActivePopover.NONE
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
+
+                // Top-left subtle status badges: Page counter + Reset zoom pill
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(start = 12.dp, top = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (uiState.pages.size > 1 || isDraggingScrollHandle) {
+                        Surface(
+                            color = OretanColors.SurfaceElevated.copy(alpha = 0.88f),
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, OretanColors.BorderSubtle),
+                        ) {
+                            Text(
+                                text = "Hal ${currentPageIndex + 1} / ${uiState.pages.size}",
+                                color = OretanColors.TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+
+                    if (viewport.zoom > 1.04f) {
+                        Surface(
+                            onClick = {
+                                viewport = viewport.copy(zoom = 1f, panXPx = 0f)
+                                    .clamped(uiState.pages.size)
+                            },
+                            color = OretanColors.SurfaceElevated.copy(alpha = 0.92f),
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, OretanColors.BorderSubtle),
+                        ) {
+                            Text(
+                                text = "${(viewport.zoom * 100).roundToInt()}% · Reset",
+                                color = OretanColors.TextPrimary,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+
+                // Right-edge white floating scroll handle (matches Google Drive screenshot)
+                RightEdgeScrollHandle(
+                    viewport = viewport,
+                    pageCount = uiState.pages.size,
+                    onScrollChanged = { newScrollY ->
+                        viewport = viewport.copy(scrollYPx = newScrollY).clamped(uiState.pages.size)
+                    },
+                    onDragStateChanged = { isDraggingScrollHandle = it },
+                    modifier = Modifier.fillMaxSize(),
+                )
+
+                // Quick "+ Kertas" floating pill button at bottom-right above toolbar
+                Surface(
+                    onClick = { viewModel.addBlankPage() },
+                    color = OretanColors.SurfaceElevated,
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, OretanColors.BorderSubtle),
+                    shadowElevation = 6.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .navigationBarsPadding()
+                        .padding(end = 14.dp, bottom = 92.dp)
+                        .size(44.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "Tambah kertas kosong",
+                            tint = OretanColors.TextPrimary,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                }
+
+                // Popover for Pen / Highlighter / Eraser settings right above the pill toolbar
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(bottom = 18.dp, start = 16.dp, end = 16.dp),
+                ) {
+                    AnimatedVisibility(
+                        visible = activePopover != ActivePopover.NONE,
+                        enter = fadeIn() + slideInVertically { it / 3 },
+                        exit = fadeOut() + slideOutVertically { it / 3 },
+                    ) {
+                        ToolSettingsPopover(
+                            popover = activePopover,
+                            toolConfig = uiState.toolConfig,
+                            currentPaperStyle = uiState.pages.getOrNull(currentPageIndex)?.paperStyle
+                                ?: PaperStyle.BLANK,
+                            onSelectPenColor = { viewModel.setPenColor(it) },
+                            onSelectPenSize = { viewModel.setPenSize(it) },
+                            onSelectHighlighterColor = { viewModel.setHighlighterColor(it) },
+                            onSelectHighlighterSize = { viewModel.setHighlighterSize(it) },
+                            onSelectEraserRadius = { viewModel.setEraserRadius(it) },
+                            onSelectPaperStyle = { style ->
+                                viewModel.setPagePaperStyle(currentPageIndex, style)
+                            },
+                            onClearCurrentPage = {
+                                activePopover = ActivePopover.NONE
+                                viewModel.clearPage(currentPageIndex)
+                            },
+                            modifier = Modifier.padding(bottom = 10.dp),
+                        )
+                    }
+
+                    // Bottom floating dark pill toolbar (matches Google Drive screenshot)
+                    FloatingInkToolbar(
+                        toolConfig = uiState.toolConfig,
+                        canUndo = uiState.canUndo,
+                        canRedo = uiState.canRedo,
+                        isInkHidden = uiState.isInkHidden,
+                        onPenClick = {
+                            if (uiState.toolConfig.activeTool == ToolMode.PEN) {
+                                activePopover = if (activePopover == ActivePopover.PEN) {
+                                    ActivePopover.NONE
+                                } else {
+                                    ActivePopover.PEN
+                                }
+                            } else {
+                                viewModel.selectTool(ToolMode.PEN)
+                                activePopover = ActivePopover.NONE
+                            }
+                        },
+                        onHighlighterClick = {
+                            if (uiState.toolConfig.activeTool == ToolMode.HIGHLIGHTER) {
+                                activePopover = if (activePopover == ActivePopover.HIGHLIGHTER) {
+                                    ActivePopover.NONE
+                                } else {
+                                    ActivePopover.HIGHLIGHTER
+                                }
+                            } else {
+                                viewModel.selectTool(ToolMode.HIGHLIGHTER)
+                                activePopover = ActivePopover.NONE
+                            }
+                        },
+                        onEraserClick = {
+                            if (uiState.toolConfig.activeTool == ToolMode.ERASER) {
+                                activePopover = if (activePopover == ActivePopover.ERASER) {
+                                    ActivePopover.NONE
+                                } else {
+                                    ActivePopover.ERASER
+                                }
+                            } else {
+                                viewModel.selectTool(ToolMode.ERASER)
+                                activePopover = ActivePopover.NONE
+                            }
+                        },
+                        onUndoClick = {
+                            activePopover = ActivePopover.NONE
+                            viewModel.undo()
+                        },
+                        onRedoClick = {
+                            activePopover = ActivePopover.NONE
+                            viewModel.redo()
+                        },
+                        onToggleVisibilityClick = {
+                            activePopover = ActivePopover.NONE
+                            viewModel.toggleInkVisibility()
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    if (showRenameDialog) {
+        RenameNoteDialog(
+            currentTitle = uiState.title,
+            onDismiss = { showRenameDialog = false },
+            onConfirm = { newTitle ->
+                showRenameDialog = false
+                viewModel.renameDocument(newTitle)
+            },
+        )
+    }
+
+    if (showPaperStyleDialog) {
+        PaperStyleDialog(
+            currentStyle = uiState.pages.getOrNull(currentPageIndex)?.paperStyle
+                ?: PaperStyle.BLANK,
+            pageCount = uiState.pages.size,
+            onDismiss = { showPaperStyleDialog = false },
+            onApply = { style, applyAll ->
+                showPaperStyleDialog = false
+                viewModel.setPagePaperStyle(currentPageIndex, style, applyToAll = applyAll)
+            },
+        )
+    }
+}
+
+@Composable
+private fun EditorTopBar(
+    title: String,
+    isSaving: Boolean,
+    onBackClick: () -> Unit,
+    onTitleClick: () -> Unit,
+    onSaveClick: () -> Unit,
+    showMenu: Boolean,
+    onMenuToggle: (Boolean) -> Unit,
+    canDeletePage: Boolean,
+    onAddBlankPage: () -> Unit,
+    onPaperStyleClick: () -> Unit,
+    onSaveCopyClick: () -> Unit,
+    onExportPdf: () -> Unit,
+    onExportCurrentPagePng: () -> Unit,
+    onExportAllPng: () -> Unit,
+    onClearCurrentPage: () -> Unit,
+    onDeleteCurrentPage: () -> Unit,
+) {
+    Surface(
+        color = OretanColors.SurfaceDark,
+        shadowElevation = 2.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .height(58.dp)
+                .padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onBackClick) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "Kembali",
+                    tint = OretanColors.TextPrimary,
+                )
+            }
+
+            Text(
+                text = title,
+                color = OretanColors.TextPrimary,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onTitleClick)
+                    .padding(horizontal = 6.dp, vertical = 8.dp),
+            )
+
+            Spacer(modifier = Modifier.width(6.dp))
+
+            // Minimalist light pill Save button matching Google Drive's "Simpan salinan" button
+            Surface(
+                onClick = onSaveClick,
+                enabled = !isSaving,
+                color = OretanColors.PillLight,
+                shape = RoundedCornerShape(22.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (isSaving) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = OretanColors.PillLightText,
+                        )
+                    }
+                    Text(
+                        text = "Simpan",
+                        color = OretanColors.PillLightText,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+
+            Box {
+                IconButton(onClick = { onMenuToggle(true) }) {
+                    Icon(
+                        imageVector = Icons.Outlined.MoreVert,
+                        contentDescription = "Menu lainnya",
+                        tint = OretanColors.TextPrimary,
+                    )
+                }
+
+                DropdownMenu(
+                    expanded = showMenu,
+                    onDismissRequest = { onMenuToggle(false) },
+                    containerColor = OretanColors.SurfaceElevated,
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Tambah kertas kosong", color = OretanColors.TextPrimary) },
+                        leadingIcon = {
+                            Icon(Icons.Outlined.NoteAdd, null, tint = OretanColors.TextPrimary)
+                        },
+                        onClick = onAddBlankPage,
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Jenis kertas (Polos/Garis/Kotak)", color = OretanColors.TextPrimary) },
+                        leadingIcon = {
+                            Icon(Icons.Outlined.GridOn, null, tint = OretanColors.TextPrimary)
+                        },
+                        onClick = onPaperStyleClick,
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Simpan salinan", color = OretanColors.TextPrimary) },
+                        leadingIcon = {
+                            Icon(Icons.Outlined.ContentCopy, null, tint = OretanColors.TextPrimary)
+                        },
+                        onClick = onSaveCopyClick,
+                    )
+                    HorizontalDivider(color = OretanColors.BorderSubtle)
+                    DropdownMenuItem(
+                        text = { Text("Bagikan / Ekspor PDF", color = OretanColors.TextPrimary) },
+                        leadingIcon = {
+                            Icon(Icons.Outlined.PictureAsPdf, null, tint = OretanColors.TextPrimary)
+                        },
+                        onClick = onExportPdf,
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Bagikan halaman ini (PNG)", color = OretanColors.TextPrimary) },
+                        leadingIcon = {
+                            Icon(Icons.Outlined.Image, null, tint = OretanColors.TextPrimary)
+                        },
+                        onClick = onExportCurrentPagePng,
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Bagikan semua halaman (PNG)", color = OretanColors.TextPrimary) },
+                        leadingIcon = {
+                            Icon(Icons.Outlined.Description, null, tint = OretanColors.TextPrimary)
+                        },
+                        onClick = onExportAllPng,
+                    )
+                    HorizontalDivider(color = OretanColors.BorderSubtle)
+                    DropdownMenuItem(
+                        text = { Text("Bersihkan halaman ini", color = OretanColors.TextSecondary) },
+                        leadingIcon = {
+                            Icon(Icons.Outlined.AutoFixHigh, null, tint = OretanColors.TextSecondary)
+                        },
+                        onClick = onClearCurrentPage,
+                    )
+                    if (canDeletePage) {
+                        DropdownMenuItem(
+                            text = { Text("Hapus halaman ini", color = OretanColors.Danger) },
+                            leadingIcon = {
+                                Icon(Icons.Outlined.DeleteOutline, null, tint = OretanColors.Danger)
+                            },
+                            onClick = onDeleteCurrentPage,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Iconic white circular right-edge drag handle matching Google Drive PDF annotation,
+ * letting the user smoothly scroll up/down with 1 finger even while Pen mode is active.
+ */
+@Composable
+private fun RightEdgeScrollHandle(
+    viewport: CanvasViewport,
+    pageCount: Int,
+    onScrollChanged: (Float) -> Unit,
+    onDragStateChanged: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val maxScroll = viewport.maxScrollYPx(pageCount)
+    if (maxScroll <= 1f) return
+
+    var containerHeightPx by remember { mutableFloatStateOf(1f) }
+    val density = LocalDensity.current
+    val topMarginPx = with(density) { 16.dp.toPx() }
+    val bottomMarginPx = with(density) { 154.dp.toPx() }
+    val handleSizePx = with(density) { 44.dp.toPx() }
+
+    val trackHeight = (containerHeightPx - topMarginPx - bottomMarginPx - handleSizePx)
+        .coerceAtLeast(1f)
+    val fraction = (viewport.scrollYPx / maxScroll).coerceIn(0f, 1f)
+    val offsetY = topMarginPx + fraction * trackHeight
+
+    Box(
+        modifier = modifier.onSizeChanged { containerHeightPx = it.height.toFloat() },
+    ) {
+        Surface(
+            color = OretanColors.PaperWhite,
+            shape = CircleShape,
+            shadowElevation = 6.dp,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .offset { IntOffset(x = with(density) { 10.dp.roundToPx() }, y = offsetY.roundToInt()) }
+                .size(44.dp)
+                .pointerInput(maxScroll, trackHeight) {
+                    detectVerticalDragGestures(
+                        onDragStart = { onDragStateChanged(true) },
+                        onDragEnd = { onDragStateChanged(false) },
+                        onDragCancel = { onDragStateChanged(false) },
+                        onVerticalDrag = { change, dragAmount ->
+                            change.consume()
+                            val scrollDelta = (dragAmount / trackHeight) * maxScroll
+                            onScrollChanged((viewport.scrollYPx + scrollDelta).coerceIn(0f, maxScroll))
+                        },
+                    )
+                },
+        ) {
+            Box(
+                contentAlignment = Alignment.CenterStart,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(start = 8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.UnfoldMore,
+                    contentDescription = "Geser halaman",
+                    tint = OretanColors.PillLightText,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FloatingInkToolbar(
+    toolConfig: ToolConfig,
+    canUndo: Boolean,
+    canRedo: Boolean,
+    isInkHidden: Boolean,
+    onPenClick: () -> Unit,
+    onHighlighterClick: () -> Unit,
+    onEraserClick: () -> Unit,
+    onUndoClick: () -> Unit,
+    onRedoClick: () -> Unit,
+    onToggleVisibilityClick: () -> Unit,
+) {
+    Surface(
+        color = OretanColors.SurfaceElevated,
+        shape = RoundedCornerShape(32.dp),
+        border = BorderStroke(1.dp, OretanColors.BorderSubtle),
+        shadowElevation = 12.dp,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            // 1. Pen tool with active color bar underneath
+            ToolbarToolButton(
+                icon = Icons.Outlined.Edit,
+                contentDescription = "Pena",
+                isSelected = toolConfig.activeTool == ToolMode.PEN,
+                indicatorColor = toolConfig.penColor,
+                onClick = onPenClick,
+            )
+
+            // 2. Highlighter tool with active color bar underneath
+            ToolbarToolButton(
+                icon = Icons.Outlined.BorderColor,
+                contentDescription = "Stabilo",
+                isSelected = toolConfig.activeTool == ToolMode.HIGHLIGHTER,
+                indicatorColor = toolConfig.highlighterColor,
+                onClick = onHighlighterClick,
+            )
+
+            // 3. Eraser tool
+            ToolbarToolButton(
+                icon = Icons.Outlined.AutoFixHigh,
+                contentDescription = "Penghapus",
+                isSelected = toolConfig.activeTool == ToolMode.ERASER,
+                indicatorColor = null,
+                onClick = onEraserClick,
+            )
+
+            // 4. Undo
+            ToolbarIconAction(
+                icon = Icons.AutoMirrored.Rounded.Undo,
+                contentDescription = "Urungkan",
+                enabled = canUndo,
+                onClick = onUndoClick,
+            )
+
+            // 5. Redo
+            ToolbarIconAction(
+                icon = Icons.AutoMirrored.Rounded.Redo,
+                contentDescription = "Ulangi",
+                enabled = canRedo,
+                onClick = onRedoClick,
+            )
+
+            // 6. Hide / Show Ink
+            ToolbarIconAction(
+                icon = if (isInkHidden) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff,
+                contentDescription = if (isInkHidden) "Tampilkan coretan" else "Sembunyikan coretan",
+                enabled = true,
+                highlighted = isInkHidden,
+                onClick = onToggleVisibilityClick,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ToolbarToolButton(
+    icon: ImageVector,
+    contentDescription: String,
+    isSelected: Boolean,
+    indicatorColor: Color?,
+    onClick: () -> Unit,
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(46.dp)
+            .clip(CircleShape)
+            .background(if (isSelected) OretanColors.SurfaceHighlight else Color.Transparent)
+            .clickable(onClick = onClick),
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = OretanColors.TextPrimary,
+                modifier = Modifier.size(21.dp),
+            )
+            if (indicatorColor != null) {
+                Spacer(modifier = Modifier.height(3.dp))
+                Box(
+                    modifier = Modifier
+                        .width(20.dp)
+                        .height(3.5.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(indicatorColor),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolbarIconAction(
+    icon: ImageVector,
+    contentDescription: String,
+    enabled: Boolean,
+    highlighted: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(44.dp)
+            .clip(CircleShape)
+            .background(if (highlighted) OretanColors.SurfaceHighlight else Color.Transparent)
+            .clickable(enabled = enabled, onClick = onClick),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = if (enabled) OretanColors.TextPrimary else OretanColors.TextMuted,
+            modifier = Modifier.size(22.dp),
+        )
+    }
+}
+
+@Composable
+private fun ToolSettingsPopover(
+    popover: ActivePopover,
+    toolConfig: ToolConfig,
+    currentPaperStyle: PaperStyle,
+    onSelectPenColor: (Color) -> Unit,
+    onSelectPenSize: (Float) -> Unit,
+    onSelectHighlighterColor: (Color) -> Unit,
+    onSelectHighlighterSize: (Float) -> Unit,
+    onSelectEraserRadius: (Float) -> Unit,
+    onSelectPaperStyle: (PaperStyle) -> Unit,
+    onClearCurrentPage: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        color = OretanColors.SurfaceElevated,
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, OretanColors.BorderSubtle),
+        shadowElevation = 10.dp,
+        modifier = modifier,
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            when (popover) {
+                ActivePopover.PEN -> {
+                    ColorSwatchRow(
+                        colors = BrushPalette.PenColors,
+                        selectedColor = toolConfig.penColor,
+                        onSelect = onSelectPenColor,
+                    )
+                    SizeSelectorRow(
+                        sizes = BrushPalette.PenSizes,
+                        selectedSize = toolConfig.penSize,
+                        dotColor = toolConfig.penColor,
+                        onSelect = onSelectPenSize,
+                    )
+                    PaperQuickToggleRow(
+                        selected = currentPaperStyle,
+                        onSelect = onSelectPaperStyle,
+                    )
+                }
+
+                ActivePopover.HIGHLIGHTER -> {
+                    ColorSwatchRow(
+                        colors = BrushPalette.HighlighterColors,
+                        selectedColor = toolConfig.highlighterColor,
+                        onSelect = onSelectHighlighterColor,
+                    )
+                    SizeSelectorRow(
+                        sizes = BrushPalette.HighlighterSizes,
+                        selectedSize = toolConfig.highlighterSize,
+                        dotColor = toolConfig.highlighterColor,
+                        onSelect = onSelectHighlighterSize,
+                    )
+                }
+
+                ActivePopover.ERASER -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        BrushPalette.EraserRadii.forEachIndexed { idx, radius ->
+                            val selected = toolConfig.eraserRadius == radius
+                            val dotSize = (12 + idx * 6).dp
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (selected) OretanColors.SurfaceHighlight
+                                        else Color.Transparent,
+                                    )
+                                    .clickable { onSelectEraserRadius(radius) },
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(dotSize)
+                                        .clip(CircleShape)
+                                        .background(OretanColors.TextPrimary.copy(alpha = 0.85f)),
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.width(6.dp))
+
+                        Surface(
+                            onClick = onClearCurrentPage,
+                            color = OretanColors.SurfaceHighlight,
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Text(
+                                text = "Bersihkan halaman",
+                                color = OretanColors.TextPrimary,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
+                }
+
+                ActivePopover.NONE -> Unit
+            }
+        }
+    }
+}
+
+@Composable
+private fun ColorSwatchRow(
+    colors: List<Color>,
+    selectedColor: Color,
+    onSelect: (Color) -> Unit,
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        colors.forEach { color ->
+            val isSelected = color == selectedColor
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(32.dp)
+                    .clip(CircleShape)
+                    .background(color)
+                    .border(
+                        width = if (isSelected) 2.5.dp else 1.dp,
+                        color = if (isSelected) OretanColors.PaperWhite else OretanColors.BorderSubtle,
+                        shape = CircleShape,
+                    )
+                    .clickable { onSelect(color) },
+            ) {
+                if (isSelected) {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = null,
+                        tint = if (color == Color(0xFFFBC02D)) OretanColors.PillLightText else Color.White,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SizeSelectorRow(
+    sizes: List<Float>,
+    selectedSize: Float,
+    dotColor: Color,
+    onSelect: (Float) -> Unit,
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        sizes.forEachIndexed { idx, sizeValue ->
+            val isSelected = selectedSize == sizeValue
+            val previewDiameter = (7 + idx * 4).dp
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(if (isSelected) OretanColors.SurfaceHighlight else Color.Transparent)
+                    .clickable { onSelect(sizeValue) },
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(previewDiameter)
+                        .clip(CircleShape)
+                        .background(dotColor),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PaperQuickToggleRow(
+    selected: PaperStyle,
+    onSelect: (PaperStyle) -> Unit,
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        PaperStyle.entries.forEach { style ->
+            val isSelected = style == selected
+            Surface(
+                onClick = { onSelect(style) },
+                color = if (isSelected) OretanColors.PillLight else OretanColors.SurfaceDark,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(
+                    1.dp,
+                    if (isSelected) OretanColors.PillLight else OretanColors.BorderSubtle,
+                ),
+            ) {
+                Text(
+                    text = style.label,
+                    color = if (isSelected) OretanColors.PillLightText else OretanColors.TextSecondary,
+                    fontSize = 11.sp,
+                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RenameNoteDialog(
+    currentTitle: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var text by remember(currentTitle) { mutableStateOf(currentTitle) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = OretanColors.SurfaceElevated,
+        title = { Text("Ubah judul oretan", color = OretanColors.TextPrimary) },
+        text = {
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                singleLine = true,
+                placeholder = { Text("Mis. TIU Deret Angka CPNS", color = OretanColors.TextMuted) },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = OretanColors.TextPrimary,
+                    unfocusedTextColor = OretanColors.TextPrimary,
+                    focusedBorderColor = OretanColors.PillLight,
+                    unfocusedBorderColor = OretanColors.BorderSubtle,
+                ),
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(text) }) {
+                Text("Simpan", color = OretanColors.PillLight)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Batal", color = OretanColors.TextSecondary)
+            }
+        },
+    )
+}
+
+@Composable
+private fun PaperStyleDialog(
+    currentStyle: PaperStyle,
+    pageCount: Int,
+    onDismiss: () -> Unit,
+    onApply: (PaperStyle, Boolean) -> Unit,
+) {
+    var chosen by remember(currentStyle) { mutableStateOf(currentStyle) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = OretanColors.SurfaceElevated,
+        title = { Text("Jenis kertas", color = OretanColors.TextPrimary) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                PaperStyle.entries.forEach { style ->
+                    val selected = chosen == style
+                    Surface(
+                        onClick = { chosen = style },
+                        color = if (selected) OretanColors.SurfaceHighlight else OretanColors.SurfaceDark,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (selected) OretanColors.PillLight else OretanColors.BorderSubtle,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(style.label, color = OretanColors.TextPrimary, fontSize = 15.sp)
+                            if (selected) {
+                                Icon(
+                                    Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    tint = OretanColors.PillLight,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (pageCount > 1) {
+                    TextButton(
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        onClick = { onApply(chosen, true) },
+                    ) {
+                        Text("Semua hal", color = OretanColors.TextSecondary)
+                    }
+                }
+                TextButton(
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    onClick = { onApply(chosen, false) },
+                ) {
+                    Text("Terapkan", color = OretanColors.PillLight)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Batal", color = OretanColors.TextSecondary)
+            }
+        },
+    )
+}

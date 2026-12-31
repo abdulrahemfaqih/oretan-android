@@ -1,0 +1,66 @@
+package com.oretan.app
+
+import androidx.compose.ui.geometry.Offset
+import com.oretan.app.ink.CanvasViewport
+import com.oretan.app.ink.PageMetrics
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class InkCoordinateTransformTest {
+
+    @Test
+    fun pointerEventToWorldMatrixMatchesScalarConversion() {
+        val viewport = CanvasViewport(
+            viewportWidthPx = 1080f,
+            viewportHeightPx = 2400f,
+            zoom = 2.25f,
+            panXPx = -140f,
+            scrollYPx = 680f,
+        )
+
+        val matrix = viewport.buildPointerEventToWorldMatrix()
+        val testPoints = listOf(
+            Offset(0f, 0f),
+            Offset(540f, 1200f),
+            Offset(920f, 350f),
+            Offset(120f, 2100f),
+        )
+
+        for (pt in testPoints) {
+            val mapped = matrix.map(pt)
+            assertEquals(viewport.screenToWorldX(pt.x), mapped.x, 0.05f)
+            assertEquals(viewport.screenToWorldY(pt.y), mapped.y, 0.05f)
+
+            // Round-trip back to screen space
+            assertEquals(pt.x, viewport.worldToScreenX(mapped.x), 0.05f)
+            assertEquals(pt.y, viewport.worldToScreenY(mapped.y), 0.05f)
+        }
+    }
+
+    @Test
+    fun pageIndexLookupMapsVerticalPagesCorrectly() {
+        assertEquals(0, PageMetrics.pageIndexForWorldY(0f, pageCount = 3))
+        assertEquals(0, PageMetrics.pageIndexForWorldY(700f, pageCount = 3))
+        assertEquals(1, PageMetrics.pageIndexForWorldY(PageMetrics.pageTopWorld(1) + 200f, pageCount = 3))
+        assertEquals(2, PageMetrics.pageIndexForWorldY(PageMetrics.pageTopWorld(2) + 1200f, pageCount = 3))
+        // Clamped beyond last page
+        assertEquals(2, PageMetrics.pageIndexForWorldY(99999f, pageCount = 3))
+        assertEquals(0, PageMetrics.pageIndexForWorldY(-500f, pageCount = 3))
+    }
+
+    @Test
+    fun viewportClampingBoundsZoomPanAndScroll() {
+        val vp = CanvasViewport(
+            viewportWidthPx = 1080f,
+            viewportHeightPx = 1920f,
+            zoom = 99f,
+            panXPx = 99999f,
+            scrollYPx = -500f,
+        ).clamped(pageCount = 2)
+
+        assertEquals(PageMetrics.MAX_ZOOM, vp.zoom, 0.001f)
+        assertEquals(0f, vp.scrollYPx, 0.001f)
+        assertTrue(vp.panXPx <= vp.maxPanXPx() + 0.01f)
+    }
+}

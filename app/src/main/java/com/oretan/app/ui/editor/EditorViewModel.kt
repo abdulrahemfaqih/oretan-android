@@ -1,0 +1,444 @@
+package com.oretan.app.ui.editor
+
+import android.content.Context
+import androidx.compose.ui.graphics.Color
+import androidx.ink.brush.Brush
+import androidx.ink.geometry.AffineTransform
+import androidx.ink.geometry.Intersection.intersects
+import androidx.ink.geometry.MutableParallelogram
+import androidx.ink.geometry.MutableSegment
+import androidx.ink.geometry.MutableVec
+import androidx.ink.strokes.Stroke
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.oretan.app.data.NoteDocument
+import com.oretan.app.data.NotePage
+import com.oretan.app.data.NoteRepository
+import com.oretan.app.data.PaperStyle
+import com.oretan.app.ink.InkExporter
+import com.oretan.app.ink.PageMetrics
+import com.oretan.app.ink.ToolConfig
+import com.oretan.app.ink.ToolMode
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class EditorUiState(
+    val isLoading: Boolean = true,
+    val documentId: Long = 0L,
+    val title: String = "Kertas Kosong",
+    val pages: List<NotePage> = listOf(NotePage()),
+    val toolConfig: ToolConfig = ToolConfig(),
+    val isInkHidden: Boolean = false,
+    val canUndo: Boolean = false,
+    val canRedo: Boolean = false,
+    val isSaving: Boolean = false,
+    val isExporting: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis(),
+)
+
+sealed interface EditorEvent {
+    data class ShowMessage(val message: String) : EditorEvent
+    data class ScrollToPage(val pageIndex: Int) : EditorEvent
+}
+
+class EditorViewModel(
+    private val noteId: Long,
+    private val repository: NoteRepository,
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(EditorUiState())
+    val uiState: StateFlow<EditorUiState> = _uiState.asStateFlow()
+
+    private val _events = MutableSharedFlow<EditorEvent>(extraBufferCapacity = 8)
+    val events: SharedFlow<EditorEvent> = _events.asSharedFlow()
+
+    private val _activeBrush = MutableStateFlow(ToolConfig().buildActiveBrush())
+    val activeBrush: StateFlow<Brush> = _activeBrush.asStateFlow()
+
+    fun getCurrentBrush(): Brush = _activeBrush.value
+
+    // Snapshot undo/redo stack (immutable Stroke objects make list snapshots very lightweight)
+    private val history = mutableListOf<List<NotePage>>()
+    private var historyIndex = -1
+    private val maxHistorySize = 60
+
+    // Per-drag eraser state so a single continuous drag becomes one clean Undo step
+    private var prevEraseWorld: MutableVec? = null
+    private var pagesBeforeEraseDrag: List<NotePage>? = null
+    private var erasedDuringCurrentDrag = false
+
+    private var autoSaveJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            val loaded = repository.loadNote(noteId) ?: repository.createNewNote()
+            history.clear()
+            history.add(loaded.pages)
+            historyIndex = 0
+            _uiState.update {
+                it.copy(
+                    isLoading = false,
+                    documentId = loaded.id,
+                    title = loaded.title,
+                    pages = loaded.pages,
+                    createdAt = loaded.createdAt,
+                    canUndo = false,
+                    canRedo = false,
+                )
+            }
+        }
+    }
+
+    private fun pushHistory(newPages: List<NotePage>, scheduleSave: Boolean = true) {
+        if (historyIndex < history.size - 1) {
+            history.subList(historyIndex + 1, history.size).clear()
+        }
+        history.add(newPages)
+        historyIndex++
+        while (history.size > maxHistorySize) {
+            history.removeAt(0)
+            historyIndex--
+        }
+        _uiState.update {
+            it.copy(
+                pages = newPages,
+                canUndo = historyIndex > 0,
+                canRedo = historyIndex < history.size - 1,
+            )
+        }
+        if (scheduleSave) {
+            scheduleAutoSave()
+        }
+    }
+
+    fun onStrokesAdded(localizedStrokes: List<Pair<Int, Stroke>>) {
+        if (localizedStrokes.isEmpty()) return
+        val currentPages = _uiState.value.pages.toMutableList()
+        if (currentPages.isEmpty()) return
+
+        var changed = false
+        for ((pageIndex, stroke) in localizedStrokes) {
+            if (pageIndex in currentPages.indices) {
+                val target = currentPages[pageIndex]
+                currentPages[pageIndex] = target.copy(strokes = target.strokes + stroke)
+                changed = true
+            }
+        }
+        if (changed) {
+            pushHistory(currentPages.toList())
+        }
+    }
+
+    fun undo() {
+        if (historyIndex <= 0) return
+        historyIndex--
+        val snapshot = history[historyIndex]
+        _uiState.update {
+            it.copy(
+                pages = snapshot,
+                canUndo = historyIndex > 0,
+                canRedo = historyIndex < history.size - 1,
+            )
+        }
+        scheduleAutoSave()
+    }
+
+    fun redo() {
+        if (historyIndex >= history.size - 1) return
+        historyIndex++
+        val snapshot = history[historyIndex]
+        _uiState.update {
+            it.copy(
+                pages = snapshot,
+                canUndo = historyIndex > 0,
+                canRedo = historyIndex < history.size - 1,
+            )
+        }
+        scheduleAutoSave()
+    }
+
+    fun selectTool(mode: ToolMode) {
+        _uiState.update { state ->
+            val updated = state.toolConfig.copy(activeTool = mode)
+            _activeBrush.value = updated.buildActiveBrush()
+            state.copy(
+                toolConfig = updated,
+                isInkHidden = false, // Automatically show ink when picking a drawing tool
+            )
+        }
+    }
+
+    fun setPenColor(color: Color) {
+        _uiState.update { state ->
+            val updated = state.toolConfig.copy(activeTool = ToolMode.PEN, penColor = color)
+            _activeBrush.value = updated.buildActiveBrush()
+            state.copy(toolConfig = updated, isInkHidden = false)
+        }
+    }
+
+    fun setPenSize(size: Float) {
+        _uiState.update { state ->
+            val updated = state.toolConfig.copy(activeTool = ToolMode.PEN, penSize = size)
+            _activeBrush.value = updated.buildActiveBrush()
+            state.copy(toolConfig = updated)
+        }
+    }
+
+    fun setHighlighterColor(color: Color) {
+        _uiState.update { state ->
+            val updated = state.toolConfig.copy(
+                activeTool = ToolMode.HIGHLIGHTER,
+                highlighterColor = color,
+            )
+            _activeBrush.value = updated.buildActiveBrush()
+            state.copy(toolConfig = updated, isInkHidden = false)
+        }
+    }
+
+    fun setHighlighterSize(size: Float) {
+        _uiState.update { state ->
+            val updated = state.toolConfig.copy(
+                activeTool = ToolMode.HIGHLIGHTER,
+                highlighterSize = size,
+            )
+            _activeBrush.value = updated.buildActiveBrush()
+            state.copy(toolConfig = updated)
+        }
+    }
+
+    fun setEraserRadius(radius: Float) {
+        _uiState.update { state ->
+            state.copy(
+                toolConfig = state.toolConfig.copy(
+                    activeTool = ToolMode.ERASER,
+                    eraserRadius = radius,
+                ),
+            )
+        }
+    }
+
+    fun toggleInkVisibility() {
+        _uiState.update { it.copy(isInkHidden = !it.isInkHidden) }
+    }
+
+    fun startErase(worldX: Float, worldY: Float) {
+        prevEraseWorld = MutableVec(worldX, worldY)
+        pagesBeforeEraseDrag = _uiState.value.pages
+        erasedDuringCurrentDrag = false
+        eraseAt(worldX, worldY)
+    }
+
+    fun eraseAt(worldX: Float, worldY: Float) {
+        val prev = prevEraseWorld ?: MutableVec(worldX, worldY)
+        val curr = MutableVec(worldX, worldY)
+        prevEraseWorld = curr
+
+        val padding = _uiState.value.toolConfig.eraserRadius
+        val currentPages = _uiState.value.pages
+        var anyChanged = false
+
+        val updatedPages = currentPages.mapIndexed { pageIndex, page ->
+            if (page.strokes.isEmpty()) return@mapIndexed page
+
+            val pageTop = PageMetrics.pageTopWorld(pageIndex)
+            val pageBottom = pageTop + PageMetrics.PAGE_HEIGHT
+            val minY = minOf(prev.y, curr.y) - padding
+            val maxY = maxOf(prev.y, curr.y) + padding
+            if (maxY < pageTop || minY > pageBottom) {
+                return@mapIndexed page
+            }
+
+            val localSegment = MutableSegment(
+                MutableVec(prev.x, prev.y - pageTop),
+                MutableVec(curr.x, curr.y - pageTop),
+            )
+            val eraserBox = MutableParallelogram()
+                .populateFromSegmentAndPadding(localSegment, padding)
+
+            val remaining = page.strokes.filterNot { stroke ->
+                stroke.shape.intersects(eraserBox, AffineTransform.IDENTITY)
+            }
+            if (remaining.size != page.strokes.size) {
+                anyChanged = true
+                page.copy(strokes = remaining)
+            } else {
+                page
+            }
+        }
+
+        if (anyChanged) {
+            erasedDuringCurrentDrag = true
+            _uiState.update { it.copy(pages = updatedPages) }
+        }
+    }
+
+    fun endErase() {
+        prevEraseWorld = null
+        if (erasedDuringCurrentDrag) {
+            // Commit the entire drag as a single Undo snapshot
+            pushHistory(_uiState.value.pages)
+        }
+        pagesBeforeEraseDrag = null
+        erasedDuringCurrentDrag = false
+    }
+
+    fun addBlankPage(style: PaperStyle? = null) {
+        val currentPages = _uiState.value.pages
+        val targetStyle = style ?: currentPages.lastOrNull()?.paperStyle ?: PaperStyle.BLANK
+        val newPages = currentPages + NotePage(paperStyle = targetStyle)
+        pushHistory(newPages)
+        _events.tryEmit(EditorEvent.ScrollToPage(newPages.lastIndex))
+        _events.tryEmit(EditorEvent.ShowMessage("Halaman ${newPages.size} ditambahkan"))
+    }
+
+    fun setPagePaperStyle(pageIndex: Int, style: PaperStyle, applyToAll: Boolean = false) {
+        val currentPages = _uiState.value.pages
+        if (currentPages.isEmpty()) return
+        val newPages = if (applyToAll) {
+            currentPages.map { it.copy(paperStyle = style) }
+        } else {
+            currentPages.mapIndexed { idx, page ->
+                if (idx == pageIndex) page.copy(paperStyle = style) else page
+            }
+        }
+        pushHistory(newPages)
+    }
+
+    fun clearPage(pageIndex: Int) {
+        val currentPages = _uiState.value.pages
+        if (pageIndex !in currentPages.indices) return
+        if (currentPages[pageIndex].strokes.isEmpty()) return
+        val newPages = currentPages.mapIndexed { idx, page ->
+            if (idx == pageIndex) page.copy(strokes = emptyList()) else page
+        }
+        pushHistory(newPages)
+        _events.tryEmit(EditorEvent.ShowMessage("Halaman ${pageIndex + 1} dibersihkan"))
+    }
+
+    fun deletePage(pageIndex: Int) {
+        val currentPages = _uiState.value.pages
+        if (currentPages.size <= 1 || pageIndex !in currentPages.indices) {
+            _events.tryEmit(EditorEvent.ShowMessage("Minimal harus ada 1 halaman"))
+            return
+        }
+        val newPages = currentPages.toMutableList().apply { removeAt(pageIndex) }
+        pushHistory(newPages)
+        _events.tryEmit(EditorEvent.ShowMessage("Halaman ${pageIndex + 1} dihapus"))
+    }
+
+    fun renameDocument(newTitle: String) {
+        val cleaned = newTitle.trim().ifBlank { "Kertas Kosong" }
+        _uiState.update { it.copy(title = cleaned) }
+        saveNow(showToast = false)
+    }
+
+    private fun currentDocumentSnapshot(): NoteDocument {
+        val s = _uiState.value
+        return NoteDocument(
+            id = s.documentId,
+            title = s.title,
+            pages = s.pages,
+            createdAt = s.createdAt,
+            updatedAt = System.currentTimeMillis(),
+        )
+    }
+
+    private fun scheduleAutoSave() {
+        autoSaveJob?.cancel()
+        autoSaveJob = viewModelScope.launch {
+            delay(500)
+            persistCurrentDocument()
+        }
+    }
+
+    fun saveNow(showToast: Boolean = true, onComplete: () -> Unit = {}) {
+        autoSaveJob?.cancel()
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSaving = true) }
+            persistCurrentDocument()
+            _uiState.update { it.copy(isSaving = false) }
+            if (showToast) {
+                _events.tryEmit(EditorEvent.ShowMessage("Oretan tersimpan"))
+            }
+            onComplete()
+        }
+    }
+
+    fun saveAsCopy() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSaving = true) }
+            runCatching {
+                repository.saveCopy(currentDocumentSnapshot())
+            }.onSuccess { copy ->
+                _events.tryEmit(EditorEvent.ShowMessage("Disimpan sebagai \"${copy.title}\""))
+            }.onFailure {
+                _events.tryEmit(EditorEvent.ShowMessage("Gagal menyimpan salinan"))
+            }
+            _uiState.update { it.copy(isSaving = false) }
+        }
+    }
+
+    private suspend fun persistCurrentDocument() {
+        val state = _uiState.value
+        if (state.isLoading || state.documentId == 0L) return
+        runCatching {
+            repository.saveNote(currentDocumentSnapshot())
+        }
+    }
+
+    fun exportPdf(context: Context) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isExporting = true) }
+            runCatching {
+                val doc = currentDocumentSnapshot()
+                val uri = InkExporter.exportToPdf(
+                    context = context,
+                    document = doc,
+                    includeInk = !_uiState.value.isInkHidden,
+                )
+                InkExporter.launchShareSheet(context, uri, "application/pdf", doc.title)
+            }.onFailure {
+                _events.tryEmit(EditorEvent.ShowMessage("Gagal mengekspor PDF"))
+            }
+            _uiState.update { it.copy(isExporting = false) }
+        }
+    }
+
+    fun exportPng(context: Context, pageIndex: Int?) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isExporting = true) }
+            runCatching {
+                val doc = currentDocumentSnapshot()
+                val uri = InkExporter.exportToPng(
+                    context = context,
+                    document = doc,
+                    pageIndex = pageIndex,
+                    includeInk = !_uiState.value.isInkHidden,
+                )
+                InkExporter.launchShareSheet(context, uri, "image/png", doc.title)
+            }.onFailure {
+                _events.tryEmit(EditorEvent.ShowMessage("Gagal mengekspor PNG"))
+            }
+            _uiState.update { it.copy(isExporting = false) }
+        }
+    }
+
+    class Factory(
+        private val noteId: Long,
+        private val repository: NoteRepository,
+    ) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            return EditorViewModel(noteId, repository) as T
+        }
+    }
+}
