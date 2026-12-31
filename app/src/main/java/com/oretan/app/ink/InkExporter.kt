@@ -13,6 +13,7 @@ import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import androidx.core.content.FileProvider
 import androidx.core.graphics.createBitmap
+import androidx.core.graphics.withMatrix
 import androidx.core.graphics.withSave
 import androidx.ink.brush.StockBrushes
 import androidx.ink.brush.TextureBitmapStore
@@ -48,8 +49,7 @@ object InkExporter {
         val scale = minOf(scaleX, scaleY)
         val matrix = Matrix().apply { setScale(scale, scale) }
 
-        canvas.withSave {
-            concat(matrix)
+        canvas.withMatrix(matrix) {
             PaperBackgroundDrawer.drawPageBackground(this, page.paperStyle)
         }
 
@@ -71,12 +71,12 @@ object InkExporter {
         val isHighlighter = stroke.brush.family == StockBrushes.highlighter()
         if (isHighlighter) {
             val saveCount = canvas.saveLayer(0f, 0f, width, height, multiplyPaint)
-            canvas.withSave {
+            canvas.withMatrix(matrix) {
                 renderer.draw(canvas = this, stroke = stroke, strokeToScreenTransform = matrix)
             }
             canvas.restoreToCount(saveCount)
         } else {
-            canvas.withSave {
+            canvas.withMatrix(matrix) {
                 renderer.draw(canvas = this, stroke = stroke, strokeToScreenTransform = matrix)
             }
         }

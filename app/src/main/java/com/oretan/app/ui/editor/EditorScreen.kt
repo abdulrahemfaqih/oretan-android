@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.NoteAdd
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.automirrored.rounded.Undo
@@ -42,7 +43,6 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.GridOn
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.MoreVert
-import androidx.compose.material.icons.outlined.NoteAdd
 import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
@@ -533,7 +533,7 @@ private fun EditorTopBar(
                     DropdownMenuItem(
                         text = { Text("Tambah kertas kosong", color = OretanColors.TextPrimary) },
                         leadingIcon = {
-                            Icon(Icons.Outlined.NoteAdd, null, tint = OretanColors.TextPrimary)
+                            Icon(Icons.AutoMirrored.Outlined.NoteAdd, null, tint = OretanColors.TextPrimary)
                         },
                         onClick = onAddBlankPage,
                     )

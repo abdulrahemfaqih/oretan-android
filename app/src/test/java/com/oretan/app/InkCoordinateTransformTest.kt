@@ -63,4 +63,29 @@ class InkCoordinateTransformTest {
         assertEquals(0f, vp.scrollYPx, 0.001f)
         assertTrue(vp.panXPx <= vp.maxPanXPx() + 0.01f)
     }
+
+    @Test
+    fun screenToPageLocalAndBackMatchesExactlyAcrossZoomAndPages() {
+        val vp = CanvasViewport(
+            viewportWidthPx = 1080f,
+            viewportHeightPx = 2340f,
+            zoom = 2.6f,
+            panXPx = 180f,
+            scrollYPx = 2400f,
+        )
+
+        val pointerToWorld = vp.buildPointerEventToWorldMatrix()
+        val touchPoint = Offset(612f, 940f)
+        val worldPt = pointerToWorld.map(touchPoint)
+        val pageIndex = PageMetrics.pageIndexForWorldY(worldPt.y, pageCount = 3)
+        val pageLocalX = worldPt.x
+        val pageLocalY = worldPt.y - PageMetrics.pageTopWorld(pageIndex)
+
+        // Apply the exact same transform sequence as buildPageToScreenMatrix
+        val renderedScreenX = pageLocalX * vp.effectiveScale + vp.offsetXPx
+        val renderedScreenY = (pageLocalY + PageMetrics.pageTopWorld(pageIndex)) * vp.effectiveScale + vp.offsetYPx
+
+        assertEquals(touchPoint.x, renderedScreenX, 0.05f)
+        assertEquals(touchPoint.y, renderedScreenY, 0.05f)
+    }
 }

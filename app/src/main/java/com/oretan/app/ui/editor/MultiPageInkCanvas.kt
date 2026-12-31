@@ -5,7 +5,6 @@ import android.os.SystemClock
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.calculateCentroid
-import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -30,6 +29,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.util.fastForEach
+import androidx.core.graphics.withMatrix
 import androidx.core.graphics.withSave
 import androidx.ink.authoring.compose.InProgressStrokes
 import androidx.ink.brush.Brush
@@ -198,7 +198,7 @@ fun MultiPageInkCanvas(
                                     stroke.brush.family == StockBrushes.highlighter()
                                 if (isHighlighter) {
                                     drawContext.canvas.withSaveLayer(canvasBounds, multiplyPaint) {
-                                        nativeCanvas.withSave {
+                                        nativeCanvas.withMatrix(matrix) {
                                             strokeRenderer.draw(
                                                 canvas = this,
                                                 stroke = stroke,
@@ -207,7 +207,7 @@ fun MultiPageInkCanvas(
                                         }
                                     }
                                 } else {
-                                    nativeCanvas.withSave {
+                                    nativeCanvas.withMatrix(matrix) {
                                         strokeRenderer.draw(
                                             canvas = this,
                                             stroke = stroke,
@@ -349,24 +349,24 @@ fun MultiPageInkCanvas(
                                 }
 
                                 val zoomDelta = event.calculateZoom()
-                                val panDelta = event.calculatePan()
-                                val centroid = event.calculateCentroid(useCurrent = true)
+                                val prevCentroid = event.calculateCentroid(useCurrent = false)
+                                val currCentroid = event.calculateCentroid(useCurrent = true)
 
                                 val vp = latestViewport
                                 val newZoom = (vp.zoom * zoomDelta)
                                     .coerceIn(PageMetrics.MIN_ZOOM, PageMetrics.MAX_ZOOM)
 
-                                if (centroid != Offset.Unspecified) {
-                                    // Keep the world point under the fingers anchored during zoom
-                                    val worldXBefore = vp.screenToWorldX(centroid.x)
-                                    val worldYBefore = vp.screenToWorldY(centroid.y)
+                                if (prevCentroid != Offset.Unspecified && currCentroid != Offset.Unspecified) {
+                                    // Keep the world point under the fingers anchored 1:1 during pinch & pan
+                                    val worldXBefore = vp.screenToWorldX(prevCentroid.x)
+                                    val worldYBefore = vp.screenToWorldY(prevCentroid.y)
 
                                     val newEffectiveScale = vp.baseScale * newZoom
                                     val newCenterOffsetX =
                                         (vp.viewportWidthPx - PageMetrics.PAGE_WIDTH * newEffectiveScale) * 0.5f
 
-                                    val desiredOffsetX = centroid.x + panDelta.x - worldXBefore * newEffectiveScale
-                                    val desiredOffsetY = centroid.y + panDelta.y - worldYBefore * newEffectiveScale
+                                    val desiredOffsetX = currCentroid.x - worldXBefore * newEffectiveScale
+                                    val desiredOffsetY = currCentroid.y - worldYBefore * newEffectiveScale
 
                                     val newPanX = desiredOffsetX - newCenterOffsetX
                                     val newScrollY = PageMetrics.TOP_MARGIN_WORLD * vp.baseScale - desiredOffsetY
