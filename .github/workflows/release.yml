@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.0)"
+        description: "Release tag (e.g. v1.2.1)"
         required: true
-        default: "v1.0.0"
+        default: "v1.2.1"
 
 permissions:
   contents: write
@@ -31,8 +31,23 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run unit tests & build Debug APK
-        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
+      - name: Decode persistent signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ORETAN_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "Missing ORETAN_KEYSTORE_BASE64 secret" >&2
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "${RUNNER_TEMP}/oretan-release.jks"
+
+      - name: Run unit tests & build signed Release APK
+        env:
+          ORETAN_KEYSTORE_PATH: ${{ runner.temp }}/oretan-release.jks
+          ORETAN_KEYSTORE_PASSWORD: ${{ secrets.ORETAN_KEYSTORE_PASSWORD }}
+          ORETAN_KEY_ALIAS: ${{ secrets.ORETAN_KEY_ALIAS }}
+          ORETAN_KEY_PASSWORD: ${{ secrets.ORETAN_KEY_PASSWORD }}
+        run: ./gradlew testDebugUnitTest assembleRelease --no-daemon
 
       - name: Prepare APK asset
         env:
@@ -43,23 +58,30 @@ jobs:
             TAG_NAME="${INPUT_TAG}"
           fi
           echo "RELEASE_TAG=${TAG_NAME}" >> "$GITHUB_ENV"
-          cp app/build/outputs/apk/debug/app-debug.apk "Oretan-${TAG_NAME}-debug.apk"
+          cp app/build/outputs/apk/release/app-release.apk "Oretan-${TAG_NAME}.apk"
 
-      - name: Publish GitHub Release with APK
+      - name: Publish GitHub Release with signed APK
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${RELEASE_TAG}" "Oretan-${RELEASE_TAG}-debug.apk" \
+          gh release create "${RELEASE_TAG}" "Oretan-${RELEASE_TAG}.apk" \
             --title "Oretan ${RELEASE_TAG}" \
-            --notes "Rilis **Oretan ${RELEASE_TAG}** — aplikasi catatan oret-oretan Android (Kotlin + Jetpack Compose + Jetpack Ink 1.0.0) minimalis putih & abu-abu tua mirip anotasi PDF Google Drive.
+            --notes "Rilis **Oretan ${RELEASE_TAG}** — aplikasi catatan oret-oretan Android (Kotlin + Jetpack Compose + Jetpack Ink 1.0.0) minimalis putih & abu-abu tua.
 
           ### Fitur Utama
           - Goresan ultra-mulus & responsif untuk jari (Jetpack Ink 1.0.0 + Motion Prediction)
-          - Multi-halaman kertas A4 vertikal + zoom/geser 2 jari + handle gulir putih di tepi kanan
-          - Pena, Stabilo (\`BlendMode.Multiply\`), Penghapus geometri, Undo/Redo, Sembunyikan coretan, serta pola kertas Polos / Bergaris / Kotak-kotak
-          - Beranda grid thumbnail, pencarian, duplikat, ubah nama, dan penyimpanan lokal lossless (Room)
-          - Ekspor & bagikan ke **PDF multi-halaman** atau **PNG resolusi tinggi**
+          - Impor file PDF soal & sisipkan kertas kosong di tengah halaman
+          - Tambah Teks (\`T\`) vektor tajam, bisa digeser 1 jari, edit warna/ukuran/tebal
+          - Zoom hingga \`10x\` dengan render detail PDF tajam + gestur 2 jari tenang & mulus
+          - Pena ekstra tipis (\`0.6 – 16.0\`) + slider, Stabilo (\`BlendMode.Multiply\`), Penghapus geometri, Undo/Redo
+          - Beranda grid thumbnail, pencarian, penyimpanan lokal lossless, serta ekspor **PDF & PNG**
+          - Ditandatangani dengan **keystore permanen** agar update selanjutnya selalu bisa langsung menimpa tanpa bentrok.
 
           ### Cara Install
-          1. Unduh \`Oretan-${RELEASE_TAG}-debug.apk\` di bawah.
-          2. Buka di HP Android (Android 8.0 / API 26+) dan pasang."
+          1. Unduh \`Oretan-${RELEASE_TAG}.apk\` di bawah.
+          2. Jika sebelumnya memakai versi debug lama (\`v1.0.0 – v1.2.0\`), ekspor catatan penting terlebih dahulu lalu uninstall versi lama satu kali saja.
+          3. Pasang \`Oretan-${RELEASE_TAG}.apk\` (Android 8.0 / API 26+). Update berikutnya akan langsung menimpa otomatis tanpa hapus data."
+
+      - name: Clean up keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/oretan-release.jks"

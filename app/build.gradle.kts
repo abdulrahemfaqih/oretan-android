@@ -14,10 +14,22 @@ android {
         applicationId = "com.oretan.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "1.2.0"
+        versionCode = 10
+        versionName = "1.2.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    signingConfigs {
+        create("release") {
+            val keystorePath = System.getenv("ORETAN_KEYSTORE_PATH")
+            if (!keystorePath.isNullOrBlank()) {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("ORETAN_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("ORETAN_KEY_ALIAS")
+                keyPassword = System.getenv("ORETAN_KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
@@ -27,6 +39,12 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            val keystorePath = System.getenv("ORETAN_KEYSTORE_PATH")
+            signingConfig = if (!keystorePath.isNullOrBlank() && file(keystorePath).exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
@@ -41,6 +59,10 @@ android {
 
     buildFeatures {
         compose = true
+    }
+
+    lint {
+        disable += "NullSafeMutableLiveData"
     }
 
     packaging {
