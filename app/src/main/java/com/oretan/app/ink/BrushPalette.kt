@@ -32,12 +32,17 @@ object BrushPalette {
     val DefaultHighlighterColor = Color(0xFFFBC02D)
 
     // Logical units on a 1000f-wide canonical A4 page
-    const val DefaultPenSize = 6.0f
-    const val DefaultHighlighterSize = 38.0f
+    const val MinPenSize = 0.6f
+    const val MaxPenSize = 16.0f
+    const val DefaultPenSize = 2.5f
+
+    const val MinHighlighterSize = 14.0f
+    const val MaxHighlighterSize = 72.0f
+    const val DefaultHighlighterSize = 32.0f
+
     const val DefaultEraserRadius = 26.0f
 
     const val HIGHLIGHTER_ALPHA = 0.32f
-    private const val STROKE_EPSILON = 0.2f
 
     val PenColors = listOf(
         Color(0xFF1F1F1F), // Hitam pekat
@@ -56,27 +61,29 @@ object BrushPalette {
         Color(0xFFFFB74D), // Oranye lembut
     )
 
-    val PenSizes = listOf(3.5f, 6.0f, 9.5f, 14.0f)
-    val HighlighterSizes = listOf(26.0f, 38.0f, 52.0f, 68.0f)
+    val PenSizes = listOf(0.8f, 1.5f, 2.5f, 4.5f, 8.0f)
+    val HighlighterSizes = listOf(20.0f, 32.0f, 46.0f, 64.0f)
     val EraserRadii = listOf(18.0f, 26.0f, 42.0f)
 
     fun createPenBrush(color: Color, size: Float): Brush {
-        val clampedSize = size.coerceIn(2.0f, 36.0f)
+        val clampedSize = size.coerceIn(MinPenSize, MaxPenSize)
+        val epsilon = (clampedSize * 0.08f).coerceIn(0.02f, 0.2f).coerceAtMost(clampedSize * 0.5f)
         return Brush.createWithComposeColor(
             family = StockBrushes.pressurePen(),
             color = color.copy(alpha = 1f),
             size = clampedSize,
-            epsilon = STROKE_EPSILON.coerceAtMost(clampedSize * 0.5f),
+            epsilon = epsilon,
         )
     }
 
     fun createHighlighterBrush(color: Color, size: Float): Brush {
-        val clampedSize = size.coerceIn(12.0f, 96.0f)
+        val clampedSize = size.coerceIn(MinHighlighterSize, MaxHighlighterSize)
+        val epsilon = (clampedSize * 0.02f).coerceIn(0.05f, 0.25f).coerceAtMost(clampedSize * 0.5f)
         return Brush.createWithComposeColor(
             family = StockBrushes.highlighter(),
             color = color.copy(alpha = HIGHLIGHTER_ALPHA),
             size = clampedSize,
-            epsilon = STROKE_EPSILON.coerceAtMost(clampedSize * 0.5f),
+            epsilon = epsilon,
         )
     }
 }

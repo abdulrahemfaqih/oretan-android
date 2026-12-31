@@ -140,36 +140,6 @@ fun HomeScreen(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            // Quick paper-style creation strip (Polos / Bergaris / Kotak-kotak)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "Buat cepat:",
-                    color = OretanColors.TextSecondary,
-                    fontSize = 12.sp,
-                )
-                PaperStyle.entries.forEach { style ->
-                    Surface(
-                        onClick = { viewModel.createNewNote(style) },
-                        color = OretanColors.SurfaceElevated,
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, OretanColors.BorderSubtle),
-                    ) {
-                        Text(
-                            text = "+ ${style.label}",
-                            color = OretanColors.TextPrimary,
-                            fontSize = 12.sp,
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
-                        )
-                    }
-                }
-            }
-
             when {
                 uiState.isLoading -> {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -190,7 +160,7 @@ fun HomeScreen(
                         contentPadding = PaddingValues(
                             start = 16.dp,
                             end = 16.dp,
-                            top = 4.dp,
+                            top = 14.dp,
                             bottom = 96.dp,
                         ),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -297,24 +267,13 @@ private fun HomeSearchTopBar(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(
-                    text = "Oretan",
-                    color = OretanColors.TextPrimary,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = (-0.3).sp,
-                )
-                Text(
-                    text = "Catatan Belajar",
-                    color = OretanColors.TextSecondary,
-                    fontSize = 12.sp,
-                )
-            }
+            Text(
+                text = "Oretan",
+                color = OretanColors.TextPrimary,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = (-0.3).sp,
+            )
 
             Surface(
                 color = OretanColors.SurfaceElevated,

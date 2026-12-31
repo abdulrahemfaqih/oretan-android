@@ -101,7 +101,7 @@ object StrokeSerializer {
             val inputs = ByteArrayInputStream(serialized.inputs).use { inputStream ->
                 StrokeInputBatch.decode(inputStream)
             }
-            val safeSize = serialized.brush.size.coerceAtLeast(1f)
+            val safeSize = serialized.brush.size.coerceAtLeast(0.5f)
             val safeEpsilon = serialized.brush.epsilon.coerceIn(0.01f, safeSize)
             val brush = Brush.createWithColorLong(
                 family = enumToFamily(serialized.brush.stockBrush),
