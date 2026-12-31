@@ -505,7 +505,7 @@ fun MultiPageInkCanvas(
             )
         }
 
-        // Layer 3: Ultra-responsive 2-finger Pinch-to-Zoom & Pan + Momentum Fling
+        // Layer 3: Calm, Google-Drive-grade 2-finger Pinch-to-Zoom & Pan + Controlled Fling
         // Placed AFTER InProgressStrokes so it observes Initial pass first and shares 1-finger ink down.
         Box(
             modifier = Modifier
@@ -515,6 +515,10 @@ fun MultiPageInkCanvas(
                     awaitEachGesture {
                         var inTwoFingerGesture = false
                         var consumedStopFlingTap = false
+                        var initialSpan = 0f
+                        var isZoomUnlocked = false
+                        var hadActiveZoom = false
+                        var pendingFlingVelocity = Offset.Zero
                         velocityTracker.resetTracking()
 
                         while (true) {
@@ -524,21 +528,30 @@ fun MultiPageInkCanvas(
                             if (pressed.isEmpty()) {
                                 if (inTwoFingerGesture) {
                                     lastMultiTouchTimeMs = SystemClock.uptimeMillis()
-                                    val velocity = velocityTracker.calculateVelocity()
-                                    val speed = hypot(velocity.x, velocity.y)
-                                    if (speed > 140f) {
-                                        // Smooth Google-Drive-style momentum glide on 2-finger flick
+                                    val speed = hypot(pendingFlingVelocity.x, pendingFlingVelocity.y)
+                                    if (!hadActiveZoom && speed > 280f) {
+                                        // Cap speed and use calm friction so 2-finger scroll glides naturally
+                                        val maxSpeed = 2800f
+                                        val clampedVel = if (speed > maxSpeed) {
+                                            val ratio = maxSpeed / speed
+                                            Offset(
+                                                pendingFlingVelocity.x * ratio,
+                                                pendingFlingVelocity.y * ratio,
+                                            )
+                                        } else {
+                                            pendingFlingVelocity
+                                        }
                                         flingJob?.cancel()
                                         flingJob = coroutineScope.launch {
                                             try {
                                                 val anim = Animatable(Offset.Zero, Offset.VectorConverter)
                                                 var prevVal = Offset.Zero
                                                 val decay = exponentialDecay<Offset>(
-                                                    frictionMultiplier = 1.65f,
-                                                    absVelocityThreshold = 25f,
+                                                    frictionMultiplier = 3.2f,
+                                                    absVelocityThreshold = 40f,
                                                 )
                                                 anim.animateDecay(
-                                                    initialVelocity = Offset(velocity.x, velocity.y),
+                                                    initialVelocity = clampedVel,
                                                     animationSpec = decay,
                                                 ) {
                                                     val delta = value - prevVal
@@ -568,8 +581,7 @@ fun MultiPageInkCanvas(
                                 break
                             }
 
-                            // If a momentum fling is currently gliding and user touches the screen,
-                            // immediately catch & stop the glide cleanly without leaving a stray dot
+                            // Immediately stop an active momentum glide on touch without leaving a pen dot
                             if (!inTwoFingerGesture && !consumedStopFlingTap && flingJob?.isActive == true) {
                                 flingJob?.cancel()
                                 flingJob = null
@@ -599,13 +611,16 @@ fun MultiPageInkCanvas(
                                     inTwoFingerGesture = true
                                     consumedStopFlingTap = false
                                     isNavigating = true
+                                    initialSpan = 0f
+                                    isZoomUnlocked = false
+                                    hadActiveZoom = false
+                                    pendingFlingVelocity = Offset.Zero
                                     lastMultiTouchTimeMs = SystemClock.uptimeMillis()
                                     velocityTracker.resetTracking()
                                     latestOnInteraction()
                                 }
 
-                                // Compute centroid & pinch ratio ONLY across pointers active in both frames
-                                // so landing finger #2 never causes a 1st-frame position jump!
+                                // Use ONLY pointers active in both previous & current frames (zero 1st-frame jump)
                                 val continuous = pressed.filter { it.previousPressed }
                                 if (continuous.size >= 2) {
                                     val prevCentroid = averagePosition(continuous, useCurrent = false)
@@ -613,8 +628,19 @@ fun MultiPageInkCanvas(
                                     val prevSpan = averageSpread(continuous, prevCentroid, useCurrent = false)
                                     val currSpan = averageSpread(continuous, currCentroid, useCurrent = true)
 
-                                    val zoomDelta = if (prevSpan > 8f && currSpan > 8f) {
-                                        (currSpan / prevSpan).coerceIn(0.75f, 1.35f)
+                                    if (initialSpan == 0f && prevSpan > 12f) {
+                                        initialSpan = prevSpan
+                                    }
+                                    if (!isZoomUnlocked && initialSpan > 12f && kotlin.math.abs(currSpan - initialSpan) > 18f) {
+                                        isZoomUnlocked = true
+                                    }
+
+                                    val zoomDelta = if (isZoomUnlocked && prevSpan > 16f && currSpan > 16f) {
+                                        val ratio = (currSpan / prevSpan).coerceIn(0.86f, 1.16f)
+                                        if (kotlin.math.abs(ratio - 1f) > 0.004f) {
+                                            hadActiveZoom = true
+                                        }
+                                        ratio
                                     } else {
                                         1f
                                     }
@@ -642,28 +668,21 @@ fun MultiPageInkCanvas(
                                         scrollYPx = newScrollY,
                                     ).clamped(latestPages.size)
 
-                                    velocityTracker.addPosition(
-                                        continuous.first().uptimeMillis,
-                                        currCentroid,
-                                    )
+                                    if (!hadActiveZoom) {
+                                        velocityTracker.addPosition(
+                                            continuous.first().uptimeMillis,
+                                            currCentroid,
+                                        )
+                                        val v = velocityTracker.calculateVelocity()
+                                        pendingFlingVelocity = Offset(v.x, v.y)
+                                    } else {
+                                        pendingFlingVelocity = Offset.Zero
+                                    }
                                 }
 
                                 event.changes.forEach { it.consume() }
                             } else if (inTwoFingerGesture && pressed.size == 1) {
-                                // Smoothly allow dragging with the remaining finger until fully lifted
-                                val remaining = pressed.first()
-                                if (remaining.previousPressed) {
-                                    val dx = remaining.position.x - remaining.previousPosition.x
-                                    val dy = remaining.position.y - remaining.previousPosition.y
-                                    if (dx != 0f || dy != 0f) {
-                                        val vp = viewportState.value
-                                        viewportState.value = vp.copy(
-                                            panXPx = vp.panXPx + dx,
-                                            scrollYPx = vp.scrollYPx - dy,
-                                        ).clamped(latestPages.size)
-                                    }
-                                    velocityTracker.addPosition(remaining.uptimeMillis, remaining.position)
-                                }
+                                // Freeze camera cleanly when 1 of 2 fingers lifts first to prevent centroid jump
                                 event.changes.forEach { it.consume() }
                             }
                         }
