@@ -1,0 +1,65 @@
+name: Build & Release APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests & build Debug APK
+        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
+
+      - name: Prepare APK asset
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${INPUT_TAG}" ]; then
+            TAG_NAME="${INPUT_TAG}"
+          fi
+          echo "RELEASE_TAG=${TAG_NAME}" >> "$GITHUB_ENV"
+          cp app/build/outputs/apk/debug/app-debug.apk "Oretan-${TAG_NAME}-debug.apk"
+
+      - name: Publish GitHub Release with APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${RELEASE_TAG}" "Oretan-${RELEASE_TAG}-debug.apk" \
+            --title "Oretan ${RELEASE_TAG}" \
+            --notes "Rilis **Oretan ${RELEASE_TAG}** — aplikasi catatan oret-oretan Android (Kotlin + Jetpack Compose + Jetpack Ink 1.0.0) minimalis putih & abu-abu tua mirip anotasi PDF Google Drive.
+
+          ### Fitur Utama
+          - Goresan ultra-mulus & responsif untuk jari (Jetpack Ink 1.0.0 + Motion Prediction)
+          - Multi-halaman kertas A4 vertikal + zoom/geser 2 jari + handle gulir putih di tepi kanan
+          - Pena, Stabilo (\`BlendMode.Multiply\`), Penghapus geometri, Undo/Redo, Sembunyikan coretan, serta pola kertas Polos / Bergaris / Kotak-kotak
+          - Beranda grid thumbnail, pencarian, duplikat, ubah nama, dan penyimpanan lokal lossless (Room)
+          - Ekspor & bagikan ke **PDF multi-halaman** atau **PNG resolusi tinggi**
+
+          ### Cara Install
+          1. Unduh \`Oretan-${RELEASE_TAG}-debug.apk\` di bawah.
+          2. Buka di HP Android (Android 8.0 / API 26+) dan pasang."
