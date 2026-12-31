@@ -1,6 +1,7 @@
 package com.oretan.app.ui.editor
 
 import android.content.Context
+import android.net.Uri
 import androidx.compose.ui.graphics.Color
 import androidx.ink.brush.Brush
 import androidx.ink.geometry.AffineTransform
@@ -291,13 +292,48 @@ class EditorViewModel(
         erasedDuringCurrentDrag = false
     }
 
-    fun addBlankPage(style: PaperStyle? = null) {
+    fun addBlankPage(afterPageIndex: Int? = null, style: PaperStyle? = null) {
         val currentPages = _uiState.value.pages
-        val targetStyle = style ?: currentPages.lastOrNull()?.paperStyle ?: PaperStyle.BLANK
-        val newPages = currentPages + NotePage(paperStyle = targetStyle)
+        val insertIndex = if (afterPageIndex != null && afterPageIndex in currentPages.indices) {
+            afterPageIndex + 1
+        } else {
+            currentPages.size
+        }
+        val referencePage = currentPages.getOrNull((insertIndex - 1).coerceAtLeast(0))
+        val targetStyle = style
+            ?: if (referencePage != null && !referencePage.isPdfPage) referencePage.paperStyle else PaperStyle.BLANK
+
+        val newPages = currentPages.toMutableList().apply {
+            add(insertIndex, NotePage(paperStyle = targetStyle))
+        }
         pushHistory(newPages)
-        _events.tryEmit(EditorEvent.ScrollToPage(newPages.lastIndex))
-        _events.tryEmit(EditorEvent.ShowMessage("Halaman ${newPages.size} ditambahkan"))
+        _events.tryEmit(EditorEvent.ScrollToPage(insertIndex))
+        _events.tryEmit(EditorEvent.ShowMessage("Halaman kosong ditambahkan (Hal. ${insertIndex + 1})"))
+    }
+
+    fun importPdfPages(uri: Uri, afterPageIndex: Int) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSaving = true) }
+            runCatching {
+                repository.importPdfPages(uri)
+            }.onSuccess { importedPages ->
+                val currentPages = _uiState.value.pages
+                val insertIndex = (afterPageIndex + 1).coerceIn(0, currentPages.size)
+                val newPages = currentPages.toMutableList().apply {
+                    addAll(insertIndex, importedPages)
+                }
+                pushHistory(newPages)
+                _events.tryEmit(EditorEvent.ScrollToPage(insertIndex))
+                _events.tryEmit(
+                    EditorEvent.ShowMessage("${importedPages.size} halaman PDF disisipkan"),
+                )
+            }.onFailure { err ->
+                _events.tryEmit(
+                    EditorEvent.ShowMessage(err.message ?: "Gagal menyisipkan file PDF"),
+                )
+            }
+            _uiState.update { it.copy(isSaving = false) }
+        }
     }
 
     fun setPagePaperStyle(pageIndex: Int, style: PaperStyle, applyToAll: Boolean = false) {

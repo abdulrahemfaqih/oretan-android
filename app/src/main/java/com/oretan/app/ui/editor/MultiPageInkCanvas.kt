@@ -1,6 +1,7 @@
 package com.oretan.app.ui.editor
 
 import android.graphics.Matrix as AndroidMatrix
+import android.graphics.RectF
 import android.os.SystemClock
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -9,11 +10,14 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -38,9 +42,11 @@ import androidx.ink.brush.TextureBitmapStore
 import androidx.ink.rendering.android.canvas.CanvasStrokeRenderer
 import androidx.ink.strokes.Stroke
 import com.oretan.app.data.NotePage
+import com.oretan.app.data.PaperStyle
 import com.oretan.app.ink.CanvasViewport
 import com.oretan.app.ink.PageMetrics
 import com.oretan.app.ink.PaperBackgroundDrawer
+import com.oretan.app.ink.PdfPageBitmapCache
 import com.oretan.app.ink.localizeWorldStrokeToPage
 import com.oretan.app.ink.pointerInputWithSiblingFallthrough
 
@@ -70,10 +76,20 @@ fun MultiPageInkCanvas(
 ) {
     val textureStore = remember { TextureBitmapStore { null } }
     val strokeRenderer = remember(textureStore) { CanvasStrokeRenderer.create(textureStore) }
+    val pdfCache = remember { PdfPageBitmapCache() }
+    val pdfRenderScope = rememberCoroutineScope()
+    var pdfRenderVersion by remember { mutableIntStateOf(0) }
+
+    DisposableEffect(Unit) {
+        onDispose { pdfCache.clear() }
+    }
 
     val multiplyPaint = remember { Paint().apply { blendMode = BlendMode.Multiply } }
-    val srcOverPaint = remember { Paint().apply { blendMode = BlendMode.SrcOver } }
     val pageMatrix = remember { AndroidMatrix() }
+    val pdfDestRect = remember { RectF() }
+    val pdfBitmapPaint = remember {
+        android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG or android.graphics.Paint.ANTI_ALIAS_FLAG)
+    }
     val pageShadowPaint = remember {
         android.graphics.Paint().apply {
             color = android.graphics.Color.argb(90, 0, 0, 0)
@@ -139,8 +155,12 @@ fun MultiPageInkCanvas(
                 }
             },
     ) {
-        // Layer 1: Multi-page white paper sheets + Dry ink strokes
+        // Layer 1: Multi-page white paper / PDF sheets + Dry ink strokes
         Canvas(modifier = Modifier.fillMaxSize()) {
+            // Observe async PDF render completions
+            @Suppress("UNUSED_VARIABLE")
+            val currentPdfVersion = pdfRenderVersion
+
             val nativeCanvas = drawContext.canvas.nativeCanvas
             val canvasBounds = drawContext.size.toRect()
             val vp = viewport
@@ -169,11 +189,43 @@ fun MultiPageInkCanvas(
                     pageShadowPaint,
                 )
 
-                // Paper sheet & pattern (Polos / Bergaris / Kotak-kotak)
-                nativeCanvas.withSave {
-                    clipRect(leftScreenX, topScreenY, rightScreenX, bottomScreenY)
-                    concat(matrix)
-                    PaperBackgroundDrawer.drawPageBackground(this, page.paperStyle)
+                // Paper sheet or imported PDF page background
+                if (page.isPdfPage) {
+                    val pdfPath = page.pdfFilePath!!
+                    val pdfIdx = page.pdfPageIndex!!
+                    val pdfBitmap = pdfCache.get(pdfPath, pdfIdx)
+                    nativeCanvas.withSave {
+                        clipRect(leftScreenX, topScreenY, rightScreenX, bottomScreenY)
+                        if (pdfBitmap != null) {
+                            pdfDestRect.set(leftScreenX, topScreenY, rightScreenX, bottomScreenY)
+                            drawBitmap(pdfBitmap, null, pdfDestRect, pdfBitmapPaint)
+                        } else {
+                            // Draw white placeholder while page renders asynchronously
+                            concat(matrix)
+                            PaperBackgroundDrawer.drawPageBackground(this, PaperStyle.BLANK)
+                            pdfCache.requestRender(pdfPath, pdfIdx, pdfRenderScope) {
+                                pdfRenderVersion++
+                            }
+                        }
+                    }
+                    // Prefetch next PDF page smoothly if adjacent
+                    pages.getOrNull(pageIndex + 1)?.let { nextPage ->
+                        if (nextPage.isPdfPage) {
+                            pdfCache.requestRender(
+                                nextPage.pdfFilePath!!,
+                                nextPage.pdfPageIndex!!,
+                                pdfRenderScope,
+                            ) {
+                                pdfRenderVersion++
+                            }
+                        }
+                    }
+                } else {
+                    nativeCanvas.withSave {
+                        clipRect(leftScreenX, topScreenY, rightScreenX, bottomScreenY)
+                        concat(matrix)
+                        PaperBackgroundDrawer.drawPageBackground(this, page.paperStyle)
+                    }
                 }
 
                 // Dry strokes + synchronous same-frame pending strokes

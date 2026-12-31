@@ -1,6 +1,7 @@
 package com.oretan.app.ui.home
 
 import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -22,6 +23,7 @@ data class HomeUiState(
     val notes: List<NoteSummary> = emptyList(),
     val query: String = "",
     val isLoading: Boolean = true,
+    val isImportingPdf: Boolean = false,
 )
 
 sealed interface HomeEvent {
@@ -34,11 +36,13 @@ class HomeViewModel(
 ) : ViewModel() {
 
     private val searchQuery = MutableStateFlow("")
+    private val importingPdf = MutableStateFlow(false)
 
     val uiState: StateFlow<HomeUiState> = combine(
         repository.observeSummaries(),
         searchQuery,
-    ) { allNotes, query ->
+        importingPdf,
+    ) { allNotes, query, isImporting ->
         val filtered = if (query.isBlank()) {
             allNotes
         } else {
@@ -49,6 +53,7 @@ class HomeViewModel(
             notes = filtered,
             query = query,
             isLoading = false,
+            isImportingPdf = isImporting,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -69,6 +74,23 @@ class HomeViewModel(
             val defaultTitle = "Kertas Kosong ($nextNumber)"
             val created = repository.createNewNote(title = defaultTitle, paperStyle = paperStyle)
             _events.tryEmit(HomeEvent.OpenEditor(created.id))
+        }
+    }
+
+    fun importPdf(uri: Uri) {
+        if (importingPdf.value) return
+        viewModelScope.launch {
+            importingPdf.value = true
+            runCatching {
+                repository.importPdfAsNewNote(uri)
+            }.onSuccess { importedDoc ->
+                _events.tryEmit(HomeEvent.OpenEditor(importedDoc.id))
+            }.onFailure { err ->
+                _events.tryEmit(
+                    HomeEvent.ShowMessage(err.message ?: "Gagal mengimpor file PDF"),
+                )
+            }
+            importingPdf.value = false
         }
     }
 

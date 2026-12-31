@@ -1,7 +1,9 @@
 package com.oretan.app.data
 
 import android.content.Context
+import android.net.Uri
 import com.oretan.app.ink.InkExporter
+import com.oretan.app.ink.PdfPageManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -54,6 +56,48 @@ class NoteRepository(
         )
     }
 
+    suspend fun importPdfAsNewNote(sourceUri: Uri): NoteDocument = withContext(Dispatchers.IO) {
+        val imported = PdfPageManager.importPdfToInternalStorage(context, sourceUri)
+        val now = System.currentTimeMillis()
+        val pdfPages = List(imported.pageCount) { pageIdx ->
+            NotePage(
+                paperStyle = PaperStyle.BLANK,
+                pdfFilePath = imported.filePath,
+                pdfPageIndex = pageIdx,
+            )
+        }
+        val entity = NoteEntity(
+            title = imported.title,
+            pagesJson = StrokeSerializer.serializePages(pdfPages),
+            pageCount = pdfPages.size,
+            createdAt = now,
+            updatedAt = now,
+            thumbnailPath = null,
+        )
+        val newId = dao.insert(entity)
+        val thumbPath = InkExporter.generateThumbnail(context, newId, pdfPages.first())
+        dao.update(entity.copy(id = newId, thumbnailPath = thumbPath))
+        NoteDocument(
+            id = newId,
+            title = imported.title,
+            pages = pdfPages,
+            createdAt = now,
+            updatedAt = now,
+            thumbnailPath = thumbPath,
+        )
+    }
+
+    suspend fun importPdfPages(sourceUri: Uri): List<NotePage> = withContext(Dispatchers.IO) {
+        val imported = PdfPageManager.importPdfToInternalStorage(context, sourceUri)
+        List(imported.pageCount) { pageIdx ->
+            NotePage(
+                paperStyle = PaperStyle.BLANK,
+                pdfFilePath = imported.filePath,
+                pdfPageIndex = pageIdx,
+            )
+        }
+    }
+
     suspend fun loadNote(id: Long): NoteDocument? = withContext(Dispatchers.IO) {
         val entity = dao.getById(id) ?: return@withContext null
         val pages = StrokeSerializer.deserializePages(entity.pagesJson)
@@ -69,8 +113,8 @@ class NoteRepository(
 
     suspend fun saveNote(document: NoteDocument): NoteDocument = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
-        val pagesJson = StrokeSerializer.serializePages(document.pages)
         val safePages = document.pages.ifEmpty { listOf(NotePage()) }
+        val pagesJson = StrokeSerializer.serializePages(safePages)
         val thumbPath = InkExporter.generateThumbnail(context, document.id, safePages.first())
         val entity = NoteEntity(
             id = document.id,
@@ -95,7 +139,21 @@ class NoteRepository(
     suspend fun saveCopy(document: NoteDocument): NoteDocument = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         val copyTitle = "${document.title.trim().ifBlank { "Kertas Kosong" }} (Salinan)"
-        val safePages = document.pages.ifEmpty { listOf(NotePage()) }
+
+        // Clone any referenced PDF files so deleting one note never breaks its copy
+        val clonedPathMap = mutableMapOf<String, String>()
+        val safePages = document.pages.ifEmpty { listOf(NotePage()) }.map { page ->
+            val srcPath = page.pdfFilePath
+            if (srcPath != null) {
+                val clonedPath = clonedPathMap.getOrPut(srcPath) {
+                    PdfPageManager.duplicatePdfFile(context, srcPath) ?: srcPath
+                }
+                page.copy(pdfFilePath = clonedPath)
+            } else {
+                page
+            }
+        }
+
         val entity = NoteEntity(
             id = 0L,
             title = copyTitle,
@@ -111,6 +169,7 @@ class NoteRepository(
         document.copy(
             id = newId,
             title = copyTitle,
+            pages = safePages,
             createdAt = now,
             updatedAt = now,
             thumbnailPath = thumbPath,
@@ -127,6 +186,12 @@ class NoteRepository(
         dao.deleteById(id)
         existing?.thumbnailPath?.let { path ->
             runCatching { File(path).delete() }
+        }
+        existing?.pagesJson?.let { raw ->
+            val pages = StrokeSerializer.deserializePages(raw)
+            pages.mapNotNull { it.pdfFilePath }.distinct().forEach { pdfPath ->
+                runCatching { File(pdfPath).delete() }
+            }
         }
     }
 }

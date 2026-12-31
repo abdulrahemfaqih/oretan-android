@@ -1,6 +1,8 @@
 package com.oretan.app.ui.editor
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -46,6 +48,7 @@ import androidx.compose.material.icons.outlined.GridOn
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.PictureAsPdf
+import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.ZoomOutMap
@@ -159,6 +162,16 @@ fun EditorScreen(
     val currentPageIndex = remember(viewport, uiState.pages.size) {
         viewport.currentVisiblePageIndex(uiState.pages.size)
     }
+    val currentPage = uiState.pages.getOrNull(currentPageIndex)
+    val isCurrentPagePdf = currentPage?.isPdfPage == true
+
+    val pdfInsertLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importPdfPages(uri, afterPageIndex = currentPageIndex)
+        }
+    }
 
     Scaffold(
         containerColor = OretanColors.CanvasBackdrop,
@@ -176,6 +189,7 @@ fun EditorScreen(
                 title = uiState.title,
                 isSaving = uiState.isSaving || uiState.isExporting,
                 isZoomed = viewport.zoom > 1.04f,
+                isCurrentPagePdf = isCurrentPagePdf,
                 onBackClick = handleExit,
                 onTitleClick = { showRenameDialog = true },
                 onSaveClick = { viewModel.saveNow(showToast = true) },
@@ -184,7 +198,11 @@ fun EditorScreen(
                 canDeletePage = uiState.pages.size > 1,
                 onAddBlankPage = {
                     showOverflowMenu = false
-                    viewModel.addBlankPage()
+                    viewModel.addBlankPage(afterPageIndex = currentPageIndex)
+                },
+                onInsertPdfClick = {
+                    showOverflowMenu = false
+                    pdfInsertLauncher.launch(arrayOf("application/pdf"))
                 },
                 onResetZoom = {
                     showOverflowMenu = false
@@ -293,7 +311,7 @@ fun EditorScreen(
                     }
                 }
 
-                // Quick "+ Kertas" floating button — hides cleanly together with bottom toolbar
+                // Quick "+ Kertas" floating button — inserts blank scratch sheet right after active page
                 AnimatedVisibility(
                     visible = isToolbarVisible,
                     enter = fadeIn() + slideInVertically { it / 2 },
@@ -304,7 +322,7 @@ fun EditorScreen(
                         .padding(end = 14.dp, bottom = 92.dp),
                 ) {
                     Surface(
-                        onClick = { viewModel.addBlankPage() },
+                        onClick = { viewModel.addBlankPage(afterPageIndex = currentPageIndex) },
                         color = OretanColors.SurfaceElevated,
                         shape = CircleShape,
                         border = BorderStroke(1.dp, OretanColors.BorderSubtle),
@@ -343,8 +361,8 @@ fun EditorScreen(
                             ToolSettingsPopover(
                                 popover = activePopover,
                                 toolConfig = uiState.toolConfig,
-                                currentPaperStyle = uiState.pages.getOrNull(currentPageIndex)?.paperStyle
-                                    ?: PaperStyle.BLANK,
+                                showPaperPatternPicker = !isCurrentPagePdf,
+                                currentPaperStyle = currentPage?.paperStyle ?: PaperStyle.BLANK,
                                 onSelectPenColor = { viewModel.setPenColor(it) },
                                 onSelectPenSize = { viewModel.setPenSize(it) },
                                 onSelectHighlighterColor = { viewModel.setHighlighterColor(it) },
@@ -455,6 +473,7 @@ private fun EditorTopBar(
     title: String,
     isSaving: Boolean,
     isZoomed: Boolean,
+    isCurrentPagePdf: Boolean,
     onBackClick: () -> Unit,
     onTitleClick: () -> Unit,
     onSaveClick: () -> Unit,
@@ -462,6 +481,7 @@ private fun EditorTopBar(
     onMenuToggle: (Boolean) -> Unit,
     canDeletePage: Boolean,
     onAddBlankPage: () -> Unit,
+    onInsertPdfClick: () -> Unit,
     onResetZoom: () -> Unit,
     onPaperStyleClick: () -> Unit,
     onSaveCopyClick: () -> Unit,
@@ -556,6 +576,13 @@ private fun EditorTopBar(
                         },
                         onClick = onAddBlankPage,
                     )
+                    DropdownMenuItem(
+                        text = { Text("Sisipkan file PDF", color = OretanColors.TextPrimary) },
+                        leadingIcon = {
+                            Icon(Icons.Outlined.UploadFile, null, tint = OretanColors.TextPrimary)
+                        },
+                        onClick = onInsertPdfClick,
+                    )
                     if (isZoomed) {
                         DropdownMenuItem(
                             text = { Text("Reset zoom (100%)", color = OretanColors.TextPrimary) },
@@ -565,13 +592,15 @@ private fun EditorTopBar(
                             onClick = onResetZoom,
                         )
                     }
-                    DropdownMenuItem(
-                        text = { Text("Jenis kertas (Polos/Garis/Kotak)", color = OretanColors.TextPrimary) },
-                        leadingIcon = {
-                            Icon(Icons.Outlined.GridOn, null, tint = OretanColors.TextPrimary)
-                        },
-                        onClick = onPaperStyleClick,
-                    )
+                    if (!isCurrentPagePdf) {
+                        DropdownMenuItem(
+                            text = { Text("Jenis kertas (Polos/Garis/Kotak)", color = OretanColors.TextPrimary) },
+                            leadingIcon = {
+                                Icon(Icons.Outlined.GridOn, null, tint = OretanColors.TextPrimary)
+                            },
+                            onClick = onPaperStyleClick,
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("Simpan salinan", color = OretanColors.TextPrimary) },
                         leadingIcon = {
@@ -891,6 +920,7 @@ private fun ToolbarIconAction(
 private fun ToolSettingsPopover(
     popover: ActivePopover,
     toolConfig: ToolConfig,
+    showPaperPatternPicker: Boolean,
     currentPaperStyle: PaperStyle,
     onSelectPenColor: (Color) -> Unit,
     onSelectPenSize: (Float) -> Unit,
@@ -934,10 +964,12 @@ private fun ToolSettingsPopover(
                         accentColor = toolConfig.penColor,
                         onValueChange = onSelectPenSize,
                     )
-                    PaperQuickToggleRow(
-                        selected = currentPaperStyle,
-                        onSelect = onSelectPaperStyle,
-                    )
+                    if (showPaperPatternPicker) {
+                        PaperQuickToggleRow(
+                            selected = currentPaperStyle,
+                            onSelect = onSelectPaperStyle,
+                        )
+                    }
                 }
 
                 ActivePopover.HIGHLIGHTER -> {

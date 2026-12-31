@@ -49,8 +49,24 @@ object InkExporter {
         val scale = minOf(scaleX, scaleY)
         val matrix = Matrix().apply { setScale(scale, scale) }
 
-        canvas.withMatrix(matrix) {
-            PaperBackgroundDrawer.drawPageBackground(this, page.paperStyle)
+        if (page.isPdfPage) {
+            val rendered = PdfPageManager.drawPdfPageToCanvas(
+                canvas = canvas,
+                pdfFilePath = page.pdfFilePath!!,
+                pageIndex = page.pdfPageIndex!!,
+                targetWidth = targetWidth.toInt().coerceAtLeast(1),
+                targetHeight = targetHeight.toInt().coerceAtLeast(1),
+                forPrint = true,
+            )
+            if (!rendered) {
+                canvas.withMatrix(matrix) {
+                    PaperBackgroundDrawer.drawPageBackground(this, page.paperStyle)
+                }
+            }
+        } else {
+            canvas.withMatrix(matrix) {
+                PaperBackgroundDrawer.drawPageBackground(this, page.paperStyle)
+            }
         }
 
         if (!includeInk || page.strokes.isEmpty()) return

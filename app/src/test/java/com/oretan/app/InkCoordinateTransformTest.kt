@@ -88,4 +88,32 @@ class InkCoordinateTransformTest {
         assertEquals(touchPoint.x, renderedScreenX, 0.05f)
         assertEquals(touchPoint.y, renderedScreenY, 0.05f)
     }
+
+    @Test
+    fun pdfPageSerializationRoundTripPreservesPdfMetadata() {
+        val originalPages = listOf(
+            com.oretan.app.data.NotePage(
+                id = "pdf-p1",
+                paperStyle = com.oretan.app.data.PaperStyle.BLANK,
+                pdfFilePath = "/data/user/0/com.oretan.app/files/pdfs/soal_cpns.pdf",
+                pdfPageIndex = 0,
+            ),
+            com.oretan.app.data.NotePage(
+                id = "scratch-p2",
+                paperStyle = com.oretan.app.data.PaperStyle.GRID,
+                pdfFilePath = null,
+                pdfPageIndex = null,
+            ),
+        )
+
+        val encoded = com.oretan.app.data.StrokeSerializer.serializePages(originalPages)
+        val decoded = com.oretan.app.data.StrokeSerializer.deserializePages(encoded)
+
+        assertEquals(2, decoded.size)
+        assertTrue(decoded[0].isPdfPage)
+        assertEquals("/data/user/0/com.oretan.app/files/pdfs/soal_cpns.pdf", decoded[0].pdfFilePath)
+        assertEquals(0, decoded[0].pdfPageIndex)
+        assertTrue(!decoded[1].isPdfPage)
+        assertEquals(com.oretan.app.data.PaperStyle.GRID, decoded[1].paperStyle)
+    }
 }

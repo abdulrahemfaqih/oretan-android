@@ -15,7 +15,12 @@ data class NotePage(
     val id: String = UUID.randomUUID().toString(),
     val paperStyle: PaperStyle = PaperStyle.BLANK,
     val strokes: List<Stroke> = emptyList(),
-)
+    val pdfFilePath: String? = null,
+    val pdfPageIndex: Int? = null,
+) {
+    val isPdfPage: Boolean
+        get() = !pdfFilePath.isNullOrBlank() && pdfPageIndex != null
+}
 
 data class NoteDocument(
     val id: Long = 0L,

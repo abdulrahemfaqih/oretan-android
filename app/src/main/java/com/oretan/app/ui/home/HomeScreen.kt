@@ -1,6 +1,8 @@
 package com.oretan.app.ui.home
 
 import android.graphics.BitmapFactory
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -35,6 +37,7 @@ import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -93,6 +96,14 @@ fun HomeScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
+    val pdfPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importPdf(uri)
+        }
+    }
+
     var renameTarget by remember { mutableStateOf<NoteSummary?>(null) }
     var deleteTarget by remember { mutableStateOf<NoteSummary?>(null) }
 
@@ -111,7 +122,9 @@ fun HomeScreen(
         topBar = {
             HomeSearchTopBar(
                 query = uiState.query,
+                isImportingPdf = uiState.isImportingPdf,
                 onQueryChange = { viewModel.updateSearchQuery(it) },
+                onImportPdfClick = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
             )
         },
         floatingActionButton = {
@@ -257,7 +270,9 @@ fun HomeScreen(
 @Composable
 private fun HomeSearchTopBar(
     query: String,
+    isImportingPdf: Boolean,
     onQueryChange: (String) -> Unit,
+    onImportPdfClick: () -> Unit,
 ) {
     Surface(color = OretanColors.SurfaceDark) {
         Column(
@@ -267,13 +282,54 @@ private fun HomeSearchTopBar(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(
-                text = "Oretan",
-                color = OretanColors.TextPrimary,
-                fontSize = 22.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = (-0.3).sp,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = "Oretan",
+                    color = OretanColors.TextPrimary,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = (-0.3).sp,
+                )
+
+                Surface(
+                    onClick = onImportPdfClick,
+                    enabled = !isImportingPdf,
+                    color = OretanColors.SurfaceElevated,
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, OretanColors.BorderSubtle),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    ) {
+                        if (isImportingPdf) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = OretanColors.PillLight,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Outlined.UploadFile,
+                                contentDescription = null,
+                                tint = OretanColors.TextPrimary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        Text(
+                            text = if (isImportingPdf) "Mengimpor..." else "Impor PDF",
+                            color = OretanColors.TextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            }
 
             Surface(
                 color = OretanColors.SurfaceElevated,
