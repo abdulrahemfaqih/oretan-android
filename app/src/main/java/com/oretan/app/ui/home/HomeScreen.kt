@@ -69,6 +69,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -150,7 +151,6 @@ fun HomeScreen(
                 uiState.notes.isEmpty() -> {
                     EmptyNotesState(
                         hasSearchQuery = uiState.query.isNotBlank(),
-                        onCreateClick = { viewModel.createNewNote(PaperStyle.BLANK) },
                     )
                 }
 
@@ -508,12 +508,11 @@ private fun NoteGridCard(
 @Composable
 private fun EmptyNotesState(
     hasSearchQuery: Boolean,
-    onCreateClick: () -> Unit,
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 32.dp),
+            .padding(horizontal = 36.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
@@ -521,7 +520,7 @@ private fun EmptyNotesState(
             imageVector = Icons.Outlined.EditNote,
             contentDescription = null,
             tint = OretanColors.TextMuted,
-            modifier = Modifier.size(64.dp),
+            modifier = Modifier.size(60.dp),
         )
         Spacer(modifier = Modifier.height(14.dp))
         Text(
@@ -529,33 +528,19 @@ private fun EmptyNotesState(
             color = OretanColors.TextPrimary,
             fontSize = 17.sp,
             fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.Center,
         )
         Spacer(modifier = Modifier.height(6.dp))
         Text(
             text = if (hasSearchQuery) {
-                "Coba kata kunci lain untuk mencari catatan belajar Anda."
+                "Coba kata kunci lain untuk mencari oretan Anda."
             } else {
-                "Tekan \"Kertas Baru\" untuk mulai menulis rumus & coretan matematika dengan mulus."
+                "Tekan \"+ Kertas Baru\" di bawah untuk mulai mencoret."
             },
             color = OretanColors.TextSecondary,
             fontSize = 13.5.sp,
+            textAlign = TextAlign.Center,
         )
-        if (!hasSearchQuery) {
-            Spacer(modifier = Modifier.height(20.dp))
-            Surface(
-                onClick = onCreateClick,
-                color = OretanColors.PillLight,
-                shape = RoundedCornerShape(22.dp),
-            ) {
-                Text(
-                    text = "Buat Kertas Kosong",
-                    color = OretanColors.PillLightText,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 14.sp,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
-                )
-            }
-        }
     }
 }
 
