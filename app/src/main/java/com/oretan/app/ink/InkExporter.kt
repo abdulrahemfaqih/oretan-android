@@ -69,10 +69,20 @@ object InkExporter {
             }
         }
 
-        if (!includeInk || page.strokes.isEmpty()) return
+        if (!includeInk) return
 
-        page.strokes.forEach { stroke ->
-            drawStrokeWithProperBlend(canvas, stroke, matrix, renderer, targetWidth, targetHeight)
+        if (page.strokes.isNotEmpty()) {
+            page.strokes.forEach { stroke ->
+                drawStrokeWithProperBlend(canvas, stroke, matrix, renderer, targetWidth, targetHeight)
+            }
+        }
+
+        if (page.texts.isNotEmpty()) {
+            canvas.withMatrix(matrix) {
+                page.texts.forEach { textItem ->
+                    PageTextRenderer.drawTextItem(this, textItem, showSelectionFrame = false)
+                }
+            }
         }
     }
 

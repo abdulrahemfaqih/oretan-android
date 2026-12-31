@@ -54,7 +54,9 @@ import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.ZoomOutMap
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.FormatBold
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Title
 import androidx.compose.material.icons.rounded.UnfoldMore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -86,6 +88,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -102,6 +106,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.oretan.app.data.NoteTextItem
 import com.oretan.app.data.PaperStyle
 import com.oretan.app.ink.BrushPalette
 import com.oretan.app.ink.CanvasViewport
@@ -117,7 +122,13 @@ private enum class ActivePopover {
     NONE,
     PEN,
     HIGHLIGHTER,
+    TEXT,
     ERASER,
+}
+
+private sealed interface TextDialogRequest {
+    data class Create(val pageIndex: Int, val pageX: Float, val pageY: Float) : TextDialogRequest
+    data class Edit(val pageIndex: Int, val item: NoteTextItem) : TextDialogRequest
 }
 
 @Composable
@@ -136,6 +147,7 @@ fun EditorScreen(
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showPaperStyleDialog by remember { mutableStateOf(false) }
+    var textDialogRequest by remember { mutableStateOf<TextDialogRequest?>(null) }
 
     val handleExit = {
         viewModel.saveNow(showToast = false) {
@@ -198,6 +210,7 @@ fun EditorScreen(
                 isSaving = uiState.isSaving || uiState.isExporting,
                 isZoomed = isZoomed,
                 isCurrentPagePdf = isCurrentPagePdf,
+                isInkHidden = uiState.isInkHidden,
                 onBackClick = handleExit,
                 onTitleClick = { showRenameDialog = true },
                 onSaveClick = { viewModel.saveNow(showToast = true) },
@@ -211,6 +224,10 @@ fun EditorScreen(
                 onInsertPdfClick = {
                     showOverflowMenu = false
                     pdfInsertLauncher.launch(arrayOf("application/pdf"))
+                },
+                onToggleInkVisibility = {
+                    showOverflowMenu = false
+                    viewModel.toggleInkVisibility()
                 },
                 onResetZoom = {
                     showOverflowMenu = false
@@ -265,12 +282,23 @@ fun EditorScreen(
                     currentBrush = activeBrush,
                     onGetNextBrush = { viewModel.getCurrentBrush() },
                     isEraserMode = uiState.toolConfig.activeTool == ToolMode.ERASER,
+                    isTextMode = uiState.toolConfig.activeTool == ToolMode.TEXT,
                     eraserRadiusWorld = uiState.toolConfig.eraserRadius,
                     isInkHidden = uiState.isInkHidden,
                     onStrokesAdded = { viewModel.onStrokesAdded(it) },
                     onEraseStart = { x, y -> viewModel.startErase(x, y) },
                     onEraseMove = { x, y -> viewModel.eraseAt(x, y) },
                     onEraseEnd = { viewModel.endErase() },
+                    onTapEmptyForText = { pageIdx, px, py ->
+                        textDialogRequest = TextDialogRequest.Create(pageIdx, px, py)
+                    },
+                    onTapExistingText = { pageIdx, item ->
+                        textDialogRequest = TextDialogRequest.Edit(pageIdx, item)
+                    },
+                    onMoveTextLive = { pageIdx, itemId, nx, ny ->
+                        viewModel.moveTextItemLive(pageIdx, itemId, nx, ny)
+                    },
+                    onCommitTextMove = { viewModel.commitTextMove() },
                     onCanvasInteraction = {
                         if (activePopover != ActivePopover.NONE) {
                             activePopover = ActivePopover.NONE
@@ -372,6 +400,9 @@ fun EditorScreen(
                                 onSelectPenSize = { viewModel.setPenSize(it) },
                                 onSelectHighlighterColor = { viewModel.setHighlighterColor(it) },
                                 onSelectHighlighterSize = { viewModel.setHighlighterSize(it) },
+                                onSelectTextColor = { viewModel.setTextColor(it) },
+                                onSelectTextSize = { viewModel.setTextSize(it) },
+                                onToggleTextBold = { viewModel.setTextBold(!uiState.toolConfig.textBold) },
                                 onSelectEraserRadius = { viewModel.setEraserRadius(it) },
                                 onSelectPaperStyle = { style ->
                                     viewModel.setPagePaperStyle(currentPageIndex, style)
@@ -388,7 +419,6 @@ fun EditorScreen(
                             toolConfig = uiState.toolConfig,
                             canUndo = uiState.canUndo,
                             canRedo = uiState.canRedo,
-                            isInkHidden = uiState.isInkHidden,
                             onPenClick = {
                                 if (uiState.toolConfig.activeTool == ToolMode.PEN) {
                                     activePopover = if (activePopover == ActivePopover.PEN) {
@@ -413,6 +443,18 @@ fun EditorScreen(
                                     activePopover = ActivePopover.NONE
                                 }
                             },
+                            onTextClick = {
+                                if (uiState.toolConfig.activeTool == ToolMode.TEXT) {
+                                    activePopover = if (activePopover == ActivePopover.TEXT) {
+                                        ActivePopover.NONE
+                                    } else {
+                                        ActivePopover.TEXT
+                                    }
+                                } else {
+                                    viewModel.selectTool(ToolMode.TEXT)
+                                    activePopover = ActivePopover.NONE
+                                }
+                            },
                             onEraserClick = {
                                 if (uiState.toolConfig.activeTool == ToolMode.ERASER) {
                                     activePopover = if (activePopover == ActivePopover.ERASER) {
@@ -433,10 +475,6 @@ fun EditorScreen(
                                 activePopover = ActivePopover.NONE
                                 viewModel.redo()
                             },
-                            onToggleVisibilityClick = {
-                                activePopover = ActivePopover.NONE
-                                viewModel.toggleInkVisibility()
-                            },
                             onHideToolbarClick = {
                                 activePopover = ActivePopover.NONE
                                 isToolbarVisible = false
@@ -446,6 +484,68 @@ fun EditorScreen(
                 }
             }
         }
+    }
+
+    textDialogRequest?.let { req ->
+        val isEditing = req is TextDialogRequest.Edit
+        val initialText = if (req is TextDialogRequest.Edit) req.item.text else ""
+        val initialColor = if (req is TextDialogRequest.Edit) {
+            Color(req.item.colorArgb)
+        } else {
+            uiState.toolConfig.textColor
+        }
+        val initialSize = if (req is TextDialogRequest.Edit) {
+            req.item.fontSize
+        } else {
+            uiState.toolConfig.textSize
+        }
+        val initialBold = if (req is TextDialogRequest.Edit) {
+            req.item.isBold
+        } else {
+            uiState.toolConfig.textBold
+        }
+
+        TextEditorDialog(
+            isEditing = isEditing,
+            initialText = initialText,
+            initialColor = initialColor,
+            initialSize = initialSize,
+            initialBold = initialBold,
+            onDismiss = { textDialogRequest = null },
+            onDelete = if (req is TextDialogRequest.Edit) {
+                {
+                    viewModel.deleteTextItem(req.pageIndex, req.item.id)
+                    textDialogRequest = null
+                }
+            } else {
+                null
+            },
+            onConfirm = { text, color, size, bold ->
+                viewModel.setTextColor(color)
+                viewModel.setTextSize(size)
+                viewModel.setTextBold(bold)
+                when (req) {
+                    is TextDialogRequest.Create -> viewModel.addTextItem(
+                        pageIndex = req.pageIndex,
+                        text = text,
+                        x = req.pageX,
+                        y = req.pageY,
+                        color = color,
+                        fontSize = size,
+                        isBold = bold,
+                    )
+                    is TextDialogRequest.Edit -> viewModel.updateTextItem(
+                        pageIndex = req.pageIndex,
+                        itemId = req.item.id,
+                        newText = text,
+                        color = color,
+                        fontSize = size,
+                        isBold = bold,
+                    )
+                }
+                textDialogRequest = null
+            },
+        )
     }
 
     if (showRenameDialog) {
@@ -479,6 +579,7 @@ private fun EditorTopBar(
     isSaving: Boolean,
     isZoomed: Boolean,
     isCurrentPagePdf: Boolean,
+    isInkHidden: Boolean,
     onBackClick: () -> Unit,
     onTitleClick: () -> Unit,
     onSaveClick: () -> Unit,
@@ -487,6 +588,7 @@ private fun EditorTopBar(
     canDeletePage: Boolean,
     onAddBlankPage: () -> Unit,
     onInsertPdfClick: () -> Unit,
+    onToggleInkVisibility: () -> Unit,
     onResetZoom: () -> Unit,
     onPaperStyleClick: () -> Unit,
     onSaveCopyClick: () -> Unit,
@@ -587,6 +689,22 @@ private fun EditorTopBar(
                             Icon(Icons.Outlined.UploadFile, null, tint = OretanColors.TextPrimary)
                         },
                         onClick = onInsertPdfClick,
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                if (isInkHidden) "Tampilkan coretan" else "Sembunyikan coretan",
+                                color = OretanColors.TextPrimary,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                if (isInkHidden) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff,
+                                null,
+                                tint = OretanColors.TextPrimary,
+                            )
+                        },
+                        onClick = onToggleInkVisibility,
                     )
                     if (isZoomed) {
                         DropdownMenuItem(
@@ -760,13 +878,12 @@ private fun FloatingInkToolbar(
     toolConfig: ToolConfig,
     canUndo: Boolean,
     canRedo: Boolean,
-    isInkHidden: Boolean,
     onPenClick: () -> Unit,
     onHighlighterClick: () -> Unit,
+    onTextClick: () -> Unit,
     onEraserClick: () -> Unit,
     onUndoClick: () -> Unit,
     onRedoClick: () -> Unit,
-    onToggleVisibilityClick: () -> Unit,
     onHideToolbarClick: () -> Unit,
 ) {
     Surface(
@@ -798,7 +915,16 @@ private fun FloatingInkToolbar(
                 onClick = onHighlighterClick,
             )
 
-            // 3. Eraser tool
+            // 3. Text tool (replaces Eye icon slot — zero extra width!)
+            ToolbarToolButton(
+                icon = Icons.Rounded.Title,
+                contentDescription = "Teks",
+                isSelected = toolConfig.activeTool == ToolMode.TEXT,
+                indicatorColor = toolConfig.textColor,
+                onClick = onTextClick,
+            )
+
+            // 4. Eraser tool
             ToolbarToolButton(
                 icon = Icons.Outlined.AutoFixHigh,
                 contentDescription = "Penghapus",
@@ -807,7 +933,7 @@ private fun FloatingInkToolbar(
                 onClick = onEraserClick,
             )
 
-            // 4. Undo
+            // 5. Undo
             ToolbarIconAction(
                 icon = Icons.AutoMirrored.Rounded.Undo,
                 contentDescription = "Urungkan",
@@ -815,21 +941,12 @@ private fun FloatingInkToolbar(
                 onClick = onUndoClick,
             )
 
-            // 5. Redo
+            // 6. Redo
             ToolbarIconAction(
                 icon = Icons.AutoMirrored.Rounded.Redo,
                 contentDescription = "Ulangi",
                 enabled = canRedo,
                 onClick = onRedoClick,
-            )
-
-            // 6. Hide / Show Ink
-            ToolbarIconAction(
-                icon = if (isInkHidden) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff,
-                contentDescription = if (isInkHidden) "Tampilkan coretan" else "Sembunyikan coretan",
-                enabled = true,
-                highlighted = isInkHidden,
-                onClick = onToggleVisibilityClick,
             )
 
             // Subtle divider + 7. Collapse toolbar
@@ -937,6 +1054,9 @@ private fun ToolSettingsPopover(
     onSelectPenSize: (Float) -> Unit,
     onSelectHighlighterColor: (Color) -> Unit,
     onSelectHighlighterSize: (Float) -> Unit,
+    onSelectTextColor: (Color) -> Unit,
+    onSelectTextSize: (Float) -> Unit,
+    onToggleTextBold: () -> Unit,
     onSelectEraserRadius: (Float) -> Unit,
     onSelectPaperStyle: (PaperStyle) -> Unit,
     onClearCurrentPage: () -> Unit,
@@ -970,6 +1090,7 @@ private fun ToolSettingsPopover(
                         onSelect = onSelectPenSize,
                     )
                     ThicknessSliderRow(
+                        label = "Tebal",
                         value = toolConfig.penSize,
                         valueRange = BrushPalette.MinPenSize..BrushPalette.MaxPenSize,
                         accentColor = toolConfig.penColor,
@@ -996,10 +1117,72 @@ private fun ToolSettingsPopover(
                         onSelect = onSelectHighlighterSize,
                     )
                     ThicknessSliderRow(
+                        label = "Tebal",
                         value = toolConfig.highlighterSize,
                         valueRange = BrushPalette.MinHighlighterSize..BrushPalette.MaxHighlighterSize,
                         accentColor = toolConfig.highlighterColor,
                         onValueChange = onSelectHighlighterSize,
+                    )
+                }
+
+                ActivePopover.TEXT -> {
+                    ColorSwatchRow(
+                        colors = BrushPalette.PenColors,
+                        selectedColor = toolConfig.textColor,
+                        onSelect = onSelectTextColor,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        BrushPalette.TextSizes.forEach { sz ->
+                            val selected = abs(toolConfig.textSize - sz) < 1f
+                            Surface(
+                                onClick = { onSelectTextSize(sz) },
+                                color = if (selected) OretanColors.PillLight else OretanColors.SurfaceDark,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, OretanColors.BorderSubtle),
+                            ) {
+                                Text(
+                                    text = sz.roundToInt().toString(),
+                                    color = if (selected) OretanColors.PillLightText else OretanColors.TextPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                        Surface(
+                            onClick = onToggleTextBold,
+                            color = if (toolConfig.textBold) OretanColors.PillLight else OretanColors.SurfaceDark,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, OretanColors.BorderSubtle),
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.FormatBold,
+                                    contentDescription = "Tebal",
+                                    tint = if (toolConfig.textBold) OretanColors.PillLightText else OretanColors.TextPrimary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+                    ThicknessSliderRow(
+                        label = "Ukuran",
+                        value = toolConfig.textSize,
+                        valueRange = BrushPalette.MinTextSize..BrushPalette.MaxTextSize,
+                        accentColor = toolConfig.textColor,
+                        snapStep = 1f,
+                        onValueChange = onSelectTextSize,
+                    )
+                    Text(
+                        text = "Ketuk kertas untuk tulis · Seret teks untuk geser",
+                        color = OretanColors.TextSecondary,
+                        fontSize = 11.sp,
                     )
                 }
 
@@ -1133,9 +1316,11 @@ private fun SizePresetRow(
 
 @Composable
 private fun ThicknessSliderRow(
+    label: String,
     value: Float,
     valueRange: ClosedFloatingPointRange<Float>,
     accentColor: Color,
+    snapStep: Float = 0.1f,
     onValueChange: (Float) -> Unit,
 ) {
     val thumbColor = if (accentColor.luminance() < 0.08f) OretanColors.PillLight else accentColor
@@ -1145,15 +1330,14 @@ private fun ThicknessSliderRow(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Text(
-            text = "Tebal",
+            text = label,
             color = OretanColors.TextSecondary,
             fontSize = 11.5.sp,
         )
         Slider(
             value = value.coerceIn(valueRange.start, valueRange.endInclusive),
             onValueChange = { raw ->
-                // Snap cleanly to 0.1 increments
-                val snapped = (raw * 10f).roundToInt() / 10f
+                val snapped = (raw / snapStep).roundToInt() * snapStep
                 onValueChange(snapped.coerceIn(valueRange.start, valueRange.endInclusive))
             },
             valueRange = valueRange,
@@ -1167,13 +1351,132 @@ private fun ThicknessSliderRow(
                 .height(28.dp),
         )
         Text(
-            text = String.format(Locale.US, "%.1f", value),
+            text = if (snapStep >= 1f) {
+                value.roundToInt().toString()
+            } else {
+                String.format(Locale.US, "%.1f", value)
+            },
             color = OretanColors.TextPrimary,
             fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
             modifier = Modifier.width(30.dp),
         )
     }
+}
+
+@Composable
+private fun TextEditorDialog(
+    isEditing: Boolean,
+    initialText: String,
+    initialColor: Color,
+    initialSize: Float,
+    initialBold: Boolean,
+    onDismiss: () -> Unit,
+    onDelete: (() -> Unit)?,
+    onConfirm: (text: String, color: Color, size: Float, isBold: Boolean) -> Unit,
+) {
+    var text by remember(initialText) { mutableStateOf(initialText) }
+    var color by remember(initialColor) { mutableStateOf(initialColor) }
+    var fontSize by remember(initialSize) { mutableFloatStateOf(initialSize) }
+    var isBold by remember(initialBold) { mutableStateOf(initialBold) }
+    val focusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        focusRequester.requestFocus()
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = OretanColors.SurfaceElevated,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = if (isEditing) "Edit teks" else "Tambah teks",
+                    color = OretanColors.TextPrimary,
+                    fontSize = 18.sp,
+                )
+                Surface(
+                    onClick = { isBold = !isBold },
+                    color = if (isBold) OretanColors.PillLight else OretanColors.SurfaceDark,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, OretanColors.BorderSubtle),
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FormatBold,
+                            contentDescription = "Tebal",
+                            tint = if (isBold) OretanColors.PillLightText else OretanColors.TextPrimary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    minLines = 2,
+                    maxLines = 5,
+                    placeholder = {
+                        Text(
+                            text = "Tulis rumus, catatan, atau keterangan...",
+                            color = OretanColors.TextMuted,
+                        )
+                    },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = OretanColors.TextPrimary,
+                        unfocusedTextColor = OretanColors.TextPrimary,
+                        focusedBorderColor = OretanColors.PillLight,
+                        unfocusedBorderColor = OretanColors.BorderSubtle,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequester),
+                )
+
+                ColorSwatchRow(
+                    colors = BrushPalette.PenColors,
+                    selectedColor = color,
+                    onSelect = { color = it },
+                )
+
+                ThicknessSliderRow(
+                    label = "Ukuran",
+                    value = fontSize,
+                    valueRange = BrushPalette.MinTextSize..BrushPalette.MaxTextSize,
+                    accentColor = color,
+                    snapStep = 1f,
+                    onValueChange = { fontSize = it },
+                )
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (onDelete != null) {
+                    TextButton(onClick = onDelete) {
+                        Text("Hapus", color = OretanColors.Danger)
+                    }
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("Batal", color = OretanColors.TextSecondary)
+                }
+                TextButton(
+                    onClick = { onConfirm(text, color, fontSize, isBold) },
+                ) {
+                    Text("Simpan", color = OretanColors.PillLight, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        },
+    )
 }
 
 @Composable

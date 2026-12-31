@@ -3,6 +3,7 @@ package com.oretan.app.ui.editor
 import android.content.Context
 import android.net.Uri
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.ink.brush.Brush
 import androidx.ink.geometry.AffineTransform
 import androidx.ink.geometry.Intersection.intersects
@@ -16,6 +17,7 @@ import androidx.lifecycle.viewModelScope
 import com.oretan.app.data.NoteDocument
 import com.oretan.app.data.NotePage
 import com.oretan.app.data.NoteRepository
+import com.oretan.app.data.NoteTextItem
 import com.oretan.app.data.PaperStyle
 import com.oretan.app.ink.InkExporter
 import com.oretan.app.ink.PageMetrics
@@ -349,12 +351,156 @@ class EditorViewModel(
         pushHistory(newPages)
     }
 
+    fun setTextColor(color: Color) {
+        _uiState.update { state ->
+            state.copy(
+                toolConfig = state.toolConfig.copy(
+                    activeTool = ToolMode.TEXT,
+                    textColor = color,
+                ),
+                isInkHidden = false,
+            )
+        }
+    }
+
+    fun setTextSize(size: Float) {
+        _uiState.update { state ->
+            state.copy(
+                toolConfig = state.toolConfig.copy(
+                    activeTool = ToolMode.TEXT,
+                    textSize = size,
+                ),
+            )
+        }
+    }
+
+    fun setTextBold(isBold: Boolean) {
+        _uiState.update { state ->
+            state.copy(
+                toolConfig = state.toolConfig.copy(
+                    activeTool = ToolMode.TEXT,
+                    textBold = isBold,
+                ),
+            )
+        }
+    }
+
+    fun addTextItem(
+        pageIndex: Int,
+        text: String,
+        x: Float,
+        y: Float,
+        color: Color,
+        fontSize: Float,
+        isBold: Boolean,
+    ) {
+        val trimmed = text.trimEnd()
+        if (trimmed.isBlank()) return
+        val currentPages = _uiState.value.pages
+        if (pageIndex !in currentPages.indices) return
+
+        val clampedX = x.coerceIn(24f, PageMetrics.PAGE_WIDTH - 140f)
+        val clampedY = y.coerceIn(24f, PageMetrics.PAGE_HEIGHT - 60f)
+        val newItem = NoteTextItem(
+            text = trimmed,
+            x = clampedX,
+            y = clampedY,
+            fontSize = fontSize.coerceIn(16f, 72f),
+            colorArgb = color.toArgb(),
+            isBold = isBold,
+        )
+        val newPages = currentPages.mapIndexed { idx, page ->
+            if (idx == pageIndex) page.copy(texts = page.texts + newItem) else page
+        }
+        pushHistory(newPages)
+    }
+
+    fun updateTextItem(
+        pageIndex: Int,
+        itemId: String,
+        newText: String,
+        color: Color,
+        fontSize: Float,
+        isBold: Boolean,
+    ) {
+        val trimmed = newText.trimEnd()
+        if (trimmed.isBlank()) {
+            deleteTextItem(pageIndex, itemId)
+            return
+        }
+        val currentPages = _uiState.value.pages
+        if (pageIndex !in currentPages.indices) return
+        val newPages = currentPages.mapIndexed { idx, page ->
+            if (idx == pageIndex) {
+                page.copy(
+                    texts = page.texts.map { item ->
+                        if (item.id == itemId) {
+                            item.copy(
+                                text = trimmed,
+                                colorArgb = color.toArgb(),
+                                fontSize = fontSize.coerceIn(16f, 72f),
+                                isBold = isBold,
+                            )
+                        } else {
+                            item
+                        }
+                    },
+                )
+            } else {
+                page
+            }
+        }
+        pushHistory(newPages)
+    }
+
+    fun deleteTextItem(pageIndex: Int, itemId: String) {
+        val currentPages = _uiState.value.pages
+        if (pageIndex !in currentPages.indices) return
+        val targetPage = currentPages[pageIndex]
+        val remaining = targetPage.texts.filterNot { it.id == itemId }
+        if (remaining.size == targetPage.texts.size) return
+        val newPages = currentPages.mapIndexed { idx, page ->
+            if (idx == pageIndex) page.copy(texts = remaining) else page
+        }
+        pushHistory(newPages)
+    }
+
+    private var movedTextDuringDrag = false
+
+    fun moveTextItemLive(pageIndex: Int, itemId: String, newX: Float, newY: Float) {
+        val currentPages = _uiState.value.pages
+        if (pageIndex !in currentPages.indices) return
+        val clampedX = newX.coerceIn(16f, PageMetrics.PAGE_WIDTH - 90f)
+        val clampedY = newY.coerceIn(16f, PageMetrics.PAGE_HEIGHT - 44f)
+        val updated = currentPages.mapIndexed { idx, page ->
+            if (idx == pageIndex) {
+                page.copy(
+                    texts = page.texts.map { item ->
+                        if (item.id == itemId) item.copy(x = clampedX, y = clampedY) else item
+                    },
+                )
+            } else {
+                page
+            }
+        }
+        movedTextDuringDrag = true
+        _uiState.update { it.copy(pages = updated) }
+    }
+
+    fun commitTextMove() {
+        if (movedTextDuringDrag) {
+            movedTextDuringDrag = false
+            pushHistory(_uiState.value.pages)
+        }
+    }
+
     fun clearPage(pageIndex: Int) {
         val currentPages = _uiState.value.pages
         if (pageIndex !in currentPages.indices) return
-        if (currentPages[pageIndex].strokes.isEmpty()) return
+        val target = currentPages[pageIndex]
+        if (target.strokes.isEmpty() && target.texts.isEmpty()) return
         val newPages = currentPages.mapIndexed { idx, page ->
-            if (idx == pageIndex) page.copy(strokes = emptyList()) else page
+            if (idx == pageIndex) page.copy(strokes = emptyList(), texts = emptyList()) else page
         }
         pushHistory(newPages)
         _events.tryEmit(EditorEvent.ShowMessage("Halaman ${pageIndex + 1} dibersihkan"))

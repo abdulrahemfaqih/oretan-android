@@ -11,10 +11,23 @@ enum class PaperStyle(val label: String) {
     GRID("Kotak-kotak"),
 }
 
+@Serializable
+data class NoteTextItem(
+    val id: String = UUID.randomUUID().toString(),
+    val text: String,
+    val x: Float,
+    val y: Float,
+    val fontSize: Float = 30f,
+    val colorArgb: Int = 0xFF1F1F1F.toInt(),
+    val isBold: Boolean = false,
+    val maxWidth: Float = 760f,
+)
+
 data class NotePage(
     val id: String = UUID.randomUUID().toString(),
     val paperStyle: PaperStyle = PaperStyle.BLANK,
     val strokes: List<Stroke> = emptyList(),
+    val texts: List<NoteTextItem> = emptyList(),
     val pdfFilePath: String? = null,
     val pdfPageIndex: Int? = null,
 ) {

@@ -24,6 +24,7 @@ data class SerializedPage(
     val id: String,
     val paperStyle: PaperStyle = PaperStyle.BLANK,
     val strokes: List<SerializedStroke> = emptyList(),
+    val texts: List<NoteTextItem> = emptyList(),
     val pdfFilePath: String? = null,
     val pdfPageIndex: Int? = null,
 )
@@ -123,6 +124,7 @@ object StrokeSerializer {
                     id = page.id,
                     paperStyle = page.paperStyle,
                     strokes = page.strokes.map(::serializeStroke),
+                    texts = page.texts,
                     pdfFilePath = page.pdfFilePath,
                     pdfPageIndex = page.pdfPageIndex,
                 )
@@ -143,6 +145,7 @@ object StrokeSerializer {
                         id = serializedPage.id,
                         paperStyle = serializedPage.paperStyle,
                         strokes = serializedPage.strokes.mapNotNull(::deserializeStroke),
+                        texts = serializedPage.texts,
                         pdfFilePath = serializedPage.pdfFilePath,
                         pdfPageIndex = serializedPage.pdfPageIndex,
                     )

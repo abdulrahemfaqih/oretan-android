@@ -48,10 +48,12 @@ import androidx.ink.brush.TextureBitmapStore
 import androidx.ink.rendering.android.canvas.CanvasStrokeRenderer
 import androidx.ink.strokes.Stroke
 import com.oretan.app.data.NotePage
+import com.oretan.app.data.NoteTextItem
 import com.oretan.app.data.PaperStyle
 import com.oretan.app.ink.CanvasViewport
 import com.oretan.app.ink.HighResPdfTile
 import com.oretan.app.ink.PageMetrics
+import com.oretan.app.ink.PageTextRenderer
 import com.oretan.app.ink.PaperBackgroundDrawer
 import com.oretan.app.ink.PdfPageBitmapCache
 import com.oretan.app.ink.PdfPageManager
@@ -82,12 +84,17 @@ fun MultiPageInkCanvas(
     currentBrush: Brush,
     onGetNextBrush: () -> Brush,
     isEraserMode: Boolean,
+    isTextMode: Boolean,
     eraserRadiusWorld: Float,
     isInkHidden: Boolean,
     onStrokesAdded: (List<Pair<Int, Stroke>>) -> Unit,
     onEraseStart: (Float, Float) -> Unit,
     onEraseMove: (Float, Float) -> Unit,
     onEraseEnd: () -> Unit,
+    onTapEmptyForText: (pageIndex: Int, pageX: Float, pageY: Float) -> Unit,
+    onTapExistingText: (pageIndex: Int, item: NoteTextItem) -> Unit,
+    onMoveTextLive: (pageIndex: Int, itemId: String, newX: Float, newY: Float) -> Unit,
+    onCommitTextMove: () -> Unit,
     onCanvasInteraction: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -251,14 +258,19 @@ fun MultiPageInkCanvas(
         }
     }
 
-    // Visual eraser indicator position (screen px)
+    // Visual eraser indicator position (screen px) & active dragged text id
     var eraserCursorPos by remember { mutableStateOf<Offset?>(null) }
+    var draggingTextId by remember { mutableStateOf<String?>(null) }
 
     val latestPages by rememberUpdatedState(pages)
     val latestOnStrokesAdded by rememberUpdatedState(onStrokesAdded)
     val latestOnEraseStart by rememberUpdatedState(onEraseStart)
     val latestOnEraseMove by rememberUpdatedState(onEraseMove)
     val latestOnEraseEnd by rememberUpdatedState(onEraseEnd)
+    val latestOnTapEmptyForText by rememberUpdatedState(onTapEmptyForText)
+    val latestOnTapExistingText by rememberUpdatedState(onTapExistingText)
+    val latestOnMoveTextLive by rememberUpdatedState(onMoveTextLive)
+    val latestOnCommitTextMove by rememberUpdatedState(onCommitTextMove)
     val latestOnInteraction by rememberUpdatedState(onCanvasInteraction)
 
     Box(
@@ -413,6 +425,23 @@ fun MultiPageInkCanvas(
                             }
                         }
                     }
+
+                    // Vector typed texts on this page (always crisp up to 10x zoom)
+                    if (page.texts.isNotEmpty()) {
+                        nativeCanvas.withSave {
+                            clipRect(leftScreenX, topScreenY, rightScreenX, bottomScreenY)
+                            withMatrix(matrix) {
+                                page.texts.fastForEach { textItem ->
+                                    PageTextRenderer.drawTextItem(
+                                        canvas = this,
+                                        item = textItem,
+                                        showSelectionFrame = isTextMode &&
+                                            (draggingTextId == textItem.id),
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -434,7 +463,7 @@ fun MultiPageInkCanvas(
             }
         }
 
-        // Layer 2: Wet ink (`InProgressStrokes`) OR 1-finger geometry Eraser
+        // Layer 2: Eraser OR Text Tap/Drag OR Wet ink (`InProgressStrokes`)
         if (isEraserMode) {
             Box(
                 modifier = Modifier
@@ -476,6 +505,117 @@ fun MultiPageInkCanvas(
                                     latestOnEraseMove(worldX, worldY)
                                 }
                                 change.consume()
+                            }
+                        }
+                    },
+            )
+        } else if (isTextMode) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            var downScreenPos: Offset? = null
+                            var hitPageIndex = -1
+                            var hitItem: NoteTextItem? = null
+                            var grabOffsetX = 0f
+                            var grabOffsetY = 0f
+                            var isDraggingText = false
+                            var canceledByMultiTouch = false
+
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Main)
+                                val pressed = event.changes.filter { it.pressed }
+
+                                if (pressed.isEmpty()) {
+                                    if (!canceledByMultiTouch && downScreenPos != null) {
+                                        if (isDraggingText) {
+                                            draggingTextId = null
+                                            latestOnCommitTextMove()
+                                        } else {
+                                            val targetItem = hitItem
+                                            if (targetItem != null && hitPageIndex >= 0) {
+                                                latestOnTapExistingText(hitPageIndex, targetItem)
+                                            } else if (hitPageIndex >= 0) {
+                                                val vp = viewportState.value
+                                                val tapWorldX = vp.screenToWorldX(downScreenPos.x)
+                                                val tapWorldY = vp.screenToWorldY(downScreenPos.y)
+                                                val pageLocalY = tapWorldY - PageMetrics.pageTopWorld(hitPageIndex)
+                                                if (tapWorldX in 0f..PageMetrics.PAGE_WIDTH &&
+                                                    pageLocalY in 0f..PageMetrics.PAGE_HEIGHT
+                                                ) {
+                                                    latestOnTapEmptyForText(hitPageIndex, tapWorldX, pageLocalY)
+                                                }
+                                            }
+                                        }
+                                    } else if (isDraggingText) {
+                                        draggingTextId = null
+                                        latestOnCommitTextMove()
+                                    }
+                                    break
+                                }
+
+                                if (pressed.size >= 2) {
+                                    canceledByMultiTouch = true
+                                    if (isDraggingText) {
+                                        draggingTextId = null
+                                        isDraggingText = false
+                                        latestOnCommitTextMove()
+                                    }
+                                    continue
+                                }
+
+                                val change = pressed.first()
+                                if (change.isConsumed || canceledByMultiTouch) continue
+
+                                val vp = viewportState.value
+                                val worldX = vp.screenToWorldX(change.position.x)
+                                val worldY = vp.screenToWorldY(change.position.y)
+
+                                if (downScreenPos == null) {
+                                    downScreenPos = change.position
+                                    latestOnInteraction()
+                                    val pIdx = PageMetrics.pageIndexForWorldY(worldY, latestPages.size)
+                                    val page = latestPages.getOrNull(pIdx)
+                                    if (page != null) {
+                                        val pageLocalY = worldY - PageMetrics.pageTopWorld(pIdx)
+                                        hitPageIndex = pIdx
+                                        val found = PageTextRenderer.hitTest(
+                                            items = page.texts,
+                                            pageX = worldX,
+                                            pageY = pageLocalY,
+                                            touchPadding = (28f / vp.zoom).coerceIn(14f, 34f),
+                                        )
+                                        hitItem = found
+                                        if (found != null) {
+                                            grabOffsetX = worldX - found.x
+                                            grabOffsetY = pageLocalY - found.y
+                                        }
+                                    }
+                                    change.consume()
+                                } else {
+                                    val targetItem = hitItem
+                                    if (targetItem != null && hitPageIndex >= 0) {
+                                        val moveDist = hypot(
+                                            change.position.x - downScreenPos.x,
+                                            change.position.y - downScreenPos.y,
+                                        )
+                                        if (!isDraggingText && moveDist > 12f) {
+                                            isDraggingText = true
+                                            draggingTextId = targetItem.id
+                                        }
+                                        if (isDraggingText) {
+                                            val pageLocalY = worldY - PageMetrics.pageTopWorld(hitPageIndex)
+                                            latestOnMoveTextLive(
+                                                hitPageIndex,
+                                                targetItem.id,
+                                                worldX - grabOffsetX,
+                                                pageLocalY - grabOffsetY,
+                                            )
+                                        }
+                                    }
+                                    change.consume()
+                                }
                             }
                         }
                     },

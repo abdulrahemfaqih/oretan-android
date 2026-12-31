@@ -116,4 +116,30 @@ class InkCoordinateTransformTest {
         assertTrue(!decoded[1].isPdfPage)
         assertEquals(com.oretan.app.data.PaperStyle.GRID, decoded[1].paperStyle)
     }
+
+    @Test
+    fun textItemSerializationRoundTripPreservesFormatting() {
+        val textItem = com.oretan.app.data.NoteTextItem(
+            id = "t-1",
+            text = "Soal No. 1: 2x - 3 = 7",
+            x = 120f,
+            y = 240f,
+            fontSize = 34f,
+            colorArgb = 0xFFF25252.toInt(),
+            isBold = true,
+        )
+        val pages = listOf(
+            com.oretan.app.data.NotePage(
+                id = "p-1",
+                texts = listOf(textItem),
+            ),
+        )
+
+        val raw = com.oretan.app.data.StrokeSerializer.serializePages(pages)
+        val decoded = com.oretan.app.data.StrokeSerializer.deserializePages(raw)
+
+        assertEquals(1, decoded.size)
+        assertEquals(1, decoded[0].texts.size)
+        assertEquals(textItem, decoded[0].texts[0])
+    }
 }
