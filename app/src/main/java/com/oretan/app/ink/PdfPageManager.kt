@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.RectF
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
@@ -24,6 +25,14 @@ data class ImportedPdfInfo(
     val title: String,
     val filePath: String,
     val pageCount: Int,
+)
+
+data class HighResPdfTile(
+    val pageIndex: Int,
+    val pdfFilePath: String,
+    val pdfPageIndex: Int,
+    val canonicalRect: RectF,
+    val bitmap: Bitmap,
 )
 
 /**
@@ -121,6 +130,68 @@ object PdfPageManager {
                                 postTranslate(dx, dy)
                             }
                             page.render(bitmap, null, matrix, renderMode)
+                            bitmap
+                        }
+                    }
+                }
+            }.getOrNull()
+        }
+    }
+
+    /**
+     * Renders only a cropped canonical sub-region [pageRectCanonical] of a PDF page
+     * into a crisp [tileWidth] x [tileHeight] bitmap for razor-sharp text at high zoom (up to 10x)
+     * without allocating massive full-page bitmaps.
+     */
+    fun renderPageRegionBitmap(
+        pdfFilePath: String,
+        pageIndex: Int,
+        pageRectCanonical: RectF,
+        tileWidth: Int,
+        tileHeight: Int,
+    ): Bitmap? {
+        val file = File(pdfFilePath)
+        if (!file.exists()) return null
+        if (tileWidth < 16 || tileHeight < 16) return null
+        val regionW = pageRectCanonical.width()
+        val regionH = pageRectCanonical.height()
+        if (regionW <= 1f || regionH <= 1f) return null
+
+        return synchronized(renderLock) {
+            runCatching {
+                ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                    PdfRenderer(pfd).use { renderer ->
+                        if (pageIndex !in 0 until renderer.pageCount) return@runCatching null
+                        renderer.openPage(pageIndex).use { page ->
+                            val bitmap = createBitmap(tileWidth, tileHeight, Bitmap.Config.ARGB_8888)
+                            bitmap.eraseColor(Color.WHITE)
+
+                            val srcW = page.width.coerceAtLeast(1).toFloat()
+                            val srcH = page.height.coerceAtLeast(1).toFloat()
+                            val baseScale = minOf(
+                                PageMetrics.PAGE_WIDTH / srcW,
+                                PageMetrics.PAGE_HEIGHT / srcH,
+                            )
+                            val dxCanonical = (PageMetrics.PAGE_WIDTH - srcW * baseScale) * 0.5f
+                            val dyCanonical = (PageMetrics.PAGE_HEIGHT - srcH * baseScale) * 0.5f
+
+                            val tileScaleX = tileWidth / regionW
+                            val tileScaleY = tileHeight / regionH
+
+                            val matrix = Matrix().apply {
+                                setScale(baseScale, baseScale)
+                                postTranslate(
+                                    dxCanonical - pageRectCanonical.left,
+                                    dyCanonical - pageRectCanonical.top,
+                                )
+                                postScale(tileScaleX, tileScaleY)
+                            }
+                            page.render(
+                                bitmap,
+                                null,
+                                matrix,
+                                PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY,
+                            )
                             bitmap
                         }
                     }

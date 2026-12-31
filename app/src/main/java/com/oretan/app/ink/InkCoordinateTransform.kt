@@ -22,7 +22,7 @@ object PageMetrics {
     const val BOTTOM_FOOTER_WORLD = 220f
 
     const val MIN_ZOOM = 1.0f
-    const val MAX_ZOOM = 4.5f
+    const val MAX_ZOOM = 10.0f
 
     fun pageTopWorld(pageIndex: Int): Float = pageIndex * PAGE_STRIDE
 

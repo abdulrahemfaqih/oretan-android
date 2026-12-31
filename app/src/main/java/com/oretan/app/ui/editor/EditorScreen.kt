@@ -75,6 +75,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -128,7 +130,7 @@ fun EditorScreen(
     val activeBrush by viewModel.activeBrush.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
-    var viewport by remember { mutableStateOf(CanvasViewport()) }
+    val viewportState = remember { mutableStateOf(CanvasViewport()) }
     var activePopover by remember { mutableStateOf(ActivePopover.NONE) }
     var isToolbarVisible by remember { mutableStateOf(true) }
     var showOverflowMenu by remember { mutableStateOf(false) }
@@ -150,17 +152,23 @@ fun EditorScreen(
                     snackbarHostState.showSnackbar(event.message)
                 }
                 is EditorEvent.ScrollToPage -> {
+                    val vp = viewportState.value
                     val targetWorldY = PageMetrics.pageTopWorld(event.pageIndex)
-                    val targetScroll = (targetWorldY * viewport.effectiveScale)
-                        .coerceIn(0f, viewport.maxScrollYPx(uiState.pages.size))
-                    viewport = viewport.copy(scrollYPx = targetScroll).clamped(uiState.pages.size)
+                    val targetScroll = (targetWorldY * vp.effectiveScale)
+                        .coerceIn(0f, vp.maxScrollYPx(uiState.pages.size))
+                    viewportState.value = vp.copy(scrollYPx = targetScroll).clamped(uiState.pages.size)
                 }
             }
         }
     }
 
-    val currentPageIndex = remember(viewport, uiState.pages.size) {
-        viewport.currentVisiblePageIndex(uiState.pages.size)
+    // Derived discrete states only recompose when crossing page boundary or zoom threshold (NOT per pixel!)
+    val pageCountState by rememberUpdatedState(uiState.pages.size)
+    val currentPageIndex by remember {
+        derivedStateOf { viewportState.value.currentVisiblePageIndex(pageCountState) }
+    }
+    val isZoomed by remember {
+        derivedStateOf { viewportState.value.zoom > 1.04f }
     }
     val currentPage = uiState.pages.getOrNull(currentPageIndex)
     val isCurrentPagePdf = currentPage?.isPdfPage == true
@@ -188,7 +196,7 @@ fun EditorScreen(
             EditorTopBar(
                 title = uiState.title,
                 isSaving = uiState.isSaving || uiState.isExporting,
-                isZoomed = viewport.zoom > 1.04f,
+                isZoomed = isZoomed,
                 isCurrentPagePdf = isCurrentPagePdf,
                 onBackClick = handleExit,
                 onTitleClick = { showRenameDialog = true },
@@ -206,7 +214,8 @@ fun EditorScreen(
                 },
                 onResetZoom = {
                     showOverflowMenu = false
-                    viewport = viewport.copy(zoom = 1f, panXPx = 0f).clamped(uiState.pages.size)
+                    viewportState.value = viewportState.value.copy(zoom = 1f, panXPx = 0f)
+                        .clamped(uiState.pages.size)
                 },
                 onPaperStyleClick = {
                     showOverflowMenu = false
@@ -249,11 +258,10 @@ fun EditorScreen(
                     CircularProgressIndicator(color = OretanColors.PillLight)
                 }
             } else {
-                // Main multi-page Jetpack Ink canvas (clean, no top-left overlays)
+                // Main multi-page Jetpack Ink canvas (zero-recomposition 120Hz pan/zoom/fling)
                 MultiPageInkCanvas(
                     pages = uiState.pages,
-                    viewport = viewport,
-                    onViewportChange = { viewport = it },
+                    viewportState = viewportState,
                     currentBrush = activeBrush,
                     onGetNextBrush = { viewModel.getCurrentBrush() },
                     isEraserMode = uiState.toolConfig.activeTool == ToolMode.ERASER,
@@ -271,14 +279,11 @@ fun EditorScreen(
                     modifier = Modifier.fillMaxSize(),
                 )
 
-                // Right-edge white floating scroll handle (smooth 1-finger scrolling across pages)
+                // Right-edge white floating scroll handle (reads viewportState in placement phase only)
                 RightEdgeScrollHandle(
-                    viewport = viewport,
+                    viewportState = viewportState,
                     pageCount = uiState.pages.size,
                     isToolbarVisible = isToolbarVisible,
-                    onScrollChanged = { newScrollY ->
-                        viewport = viewport.copy(scrollYPx = newScrollY).clamped(uiState.pages.size)
-                    },
                     modifier = Modifier.fillMaxSize(),
                 )
 
@@ -660,14 +665,16 @@ private fun EditorTopBar(
  */
 @Composable
 private fun RightEdgeScrollHandle(
-    viewport: CanvasViewport,
+    viewportState: MutableState<CanvasViewport>,
     pageCount: Int,
     isToolbarVisible: Boolean,
-    onScrollChanged: (Float) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val maxScroll = viewport.maxScrollYPx(pageCount)
-    if (maxScroll <= 1f) return
+    val latestPageCount by rememberUpdatedState(pageCount)
+    val isScrollable by remember {
+        derivedStateOf { viewportState.value.maxScrollYPx(latestPageCount) > 1f }
+    }
+    if (!isScrollable) return
 
     var containerHeightPx by remember { mutableFloatStateOf(1f) }
     var handleCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
@@ -676,16 +683,11 @@ private fun RightEdgeScrollHandle(
     val topMarginPx = with(density) { 16.dp.toPx() }
     val bottomMarginPx = with(density) { (if (isToolbarVisible) 154.dp else 36.dp).toPx() }
     val handleSizePx = with(density) { 48.dp.toPx() }
+    val edgeOverlapPx = with(density) { 6.dp.roundToPx() }
 
     val trackHeight = (containerHeightPx - topMarginPx - bottomMarginPx - handleSizePx)
         .coerceAtLeast(1f)
-    val fraction = (viewport.scrollYPx / maxScroll).coerceIn(0f, 1f)
-    val offsetY = topMarginPx + fraction * trackHeight
-
-    val latestScrollY by rememberUpdatedState(viewport.scrollYPx)
-    val latestMaxScroll by rememberUpdatedState(maxScroll)
     val latestTrackHeight by rememberUpdatedState(trackHeight)
-    val latestOnScrollChanged by rememberUpdatedState(onScrollChanged)
 
     Box(
         modifier = modifier.onSizeChanged { containerHeightPx = it.height.toFloat() },
@@ -696,7 +698,13 @@ private fun RightEdgeScrollHandle(
             shadowElevation = 6.dp,
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .offset { IntOffset(x = with(density) { 6.dp.roundToPx() }, y = offsetY.roundToInt()) }
+                .offset {
+                    val vp = viewportState.value
+                    val maxScroll = vp.maxScrollYPx(latestPageCount).coerceAtLeast(1f)
+                    val fraction = (vp.scrollYPx / maxScroll).coerceIn(0f, 1f)
+                    val offsetY = topMarginPx + fraction * latestTrackHeight
+                    IntOffset(x = edgeOverlapPx, y = offsetY.roundToInt())
+                }
                 .size(48.dp)
                 .onGloballyPositioned { coords -> handleCoords = coords }
                 .pointerInput(Unit) {
@@ -706,7 +714,7 @@ private fun RightEdgeScrollHandle(
 
                         val startCoords = handleCoords ?: return@awaitEachGesture
                         val startWindowY = startCoords.localToWindow(down.position).y
-                        val startScrollY = latestScrollY
+                        val startScrollY = viewportState.value.scrollYPx
 
                         while (true) {
                             val event = awaitPointerEvent(PointerEventPass.Main)
@@ -718,10 +726,13 @@ private fun RightEdgeScrollHandle(
                             val currCoords = handleCoords ?: break
                             val currWindowY = currCoords.localToWindow(change.position).y
                             val totalDragPx = currWindowY - startWindowY
+                            val vp = viewportState.value
+                            val maxScroll = vp.maxScrollYPx(latestPageCount).coerceAtLeast(1f)
                             val targetScroll = (
-                                startScrollY + (totalDragPx / latestTrackHeight) * latestMaxScroll
-                                ).coerceIn(0f, latestMaxScroll)
-                            latestOnScrollChanged(targetScroll)
+                                startScrollY + (totalDragPx / latestTrackHeight) * maxScroll
+                                ).coerceIn(0f, maxScroll)
+                            viewportState.value = vp.copy(scrollYPx = targetScroll)
+                                .clamped(latestPageCount)
                             change.consume()
                         }
                     }

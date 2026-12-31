@@ -67,7 +67,7 @@ object BrushPalette {
 
     fun createPenBrush(color: Color, size: Float): Brush {
         val clampedSize = size.coerceIn(MinPenSize, MaxPenSize)
-        val epsilon = (clampedSize * 0.08f).coerceIn(0.02f, 0.2f).coerceAtMost(clampedSize * 0.5f)
+        val epsilon = (clampedSize * 0.05f).coerceIn(0.015f, 0.12f).coerceAtMost(clampedSize * 0.5f)
         return Brush.createWithComposeColor(
             family = StockBrushes.pressurePen(),
             color = color.copy(alpha = 1f),

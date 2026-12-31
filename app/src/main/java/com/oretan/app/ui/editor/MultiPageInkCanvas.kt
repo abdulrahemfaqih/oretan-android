@@ -3,14 +3,17 @@ package com.oretan.app.ui.editor
 import android.graphics.Matrix as AndroidMatrix
 import android.graphics.RectF
 import android.os.SystemClock
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.exponentialDecay
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.calculateCentroid
-import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -20,6 +23,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.toRect
@@ -30,7 +34,9 @@ import androidx.compose.ui.graphics.drawscope.Stroke as ComposeStroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.withSaveLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.util.fastForEach
 import androidx.core.graphics.withMatrix
@@ -44,24 +50,35 @@ import androidx.ink.strokes.Stroke
 import com.oretan.app.data.NotePage
 import com.oretan.app.data.PaperStyle
 import com.oretan.app.ink.CanvasViewport
+import com.oretan.app.ink.HighResPdfTile
 import com.oretan.app.ink.PageMetrics
 import com.oretan.app.ink.PaperBackgroundDrawer
 import com.oretan.app.ink.PdfPageBitmapCache
+import com.oretan.app.ink.PdfPageManager
 import com.oretan.app.ink.localizeWorldStrokeToPage
 import com.oretan.app.ink.pointerInputWithSiblingFallthrough
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /**
- * Multi-page smooth ink canvas powered by Jetpack Ink 1.0.0:
- * - Low-latency hardware wet ink (`InProgressStrokes`) with zero wet-to-dry flicker handoff.
- * - High-precision dry ink (`CanvasStrokeRenderer`) with `BlendMode.Multiply` for highlighters.
- * - Coexisting 2-finger pinch-to-zoom & pan via `pointerInputWithSiblingFallthrough`.
- * - Accurate geometry-based stroke erasing with visual radius indicator.
+ * High-FPS multi-page smooth ink canvas powered by Jetpack Ink 1.0.0:
+ * - Reads [viewportState] strictly inside the Canvas Draw phase so 2-finger zoom/pan/fling
+ *   runs at native 60/120fps with ZERO Compose recomposition.
+ * - Freezes `InProgressStrokes`'s transform while navigating with 2 fingers or flinging,
+ *   avoiding pointerInput/AndroidView churn, then syncs synchronously on settle.
+ * - Smooth 2-finger pinch-to-zoom (up to 10x) + pan + natural momentum fling.
+ * - Adaptive high-resolution viewport PDF tile rendering so PDF text stays vector-sharp at 10x.
  */
 @Composable
 fun MultiPageInkCanvas(
     pages: List<NotePage>,
-    viewport: CanvasViewport,
-    onViewportChange: (CanvasViewport) -> Unit,
+    viewportState: MutableState<CanvasViewport>,
     currentBrush: Brush,
     onGetNextBrush: () -> Brush,
     isEraserMode: Boolean,
@@ -77,18 +94,27 @@ fun MultiPageInkCanvas(
     val textureStore = remember { TextureBitmapStore { null } }
     val strokeRenderer = remember(textureStore) { CanvasStrokeRenderer.create(textureStore) }
     val pdfCache = remember { PdfPageBitmapCache() }
-    val pdfRenderScope = rememberCoroutineScope()
+    val coroutineScope = rememberCoroutineScope()
+
     var pdfRenderVersion by remember { mutableIntStateOf(0) }
+    var highResTiles by remember { mutableStateOf<List<HighResPdfTile>>(emptyList()) }
 
     DisposableEffect(Unit) {
-        onDispose { pdfCache.clear() }
+        onDispose {
+            pdfCache.clear()
+            highResTiles.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
+            highResTiles = emptyList()
+        }
     }
 
     val multiplyPaint = remember { Paint().apply { blendMode = BlendMode.Multiply } }
     val pageMatrix = remember { AndroidMatrix() }
     val pdfDestRect = remember { RectF() }
+    val tileDestRect = remember { RectF() }
     val pdfBitmapPaint = remember {
-        android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG or android.graphics.Paint.ANTI_ALIAS_FLAG)
+        android.graphics.Paint(
+            android.graphics.Paint.FILTER_BITMAP_FLAG or android.graphics.Paint.ANTI_ALIAS_FLAG,
+        )
     }
     val pageShadowPaint = remember {
         android.graphics.Paint().apply {
@@ -114,64 +140,163 @@ fun MultiPageInkCanvas(
         }
     }
 
-    // Track multi-touch window to discard stray 1-2 point taps when starting a 2-finger pinch
+    // Track multi-touch / fling state to freeze InProgressStrokes churn during navigation
     var lastMultiTouchTimeMs by remember { mutableLongStateOf(0L) }
-    var isMultiTouchActive by remember { mutableStateOf(false) }
+    var isNavigating by remember { mutableStateOf(false) }
+    var flingJob by remember { mutableStateOf<Job?>(null) }
+
+    // Stable matrix for InProgressStrokes — updated ONLY when navigation settles (not per-frame!)
+    var inkPointerToWorldMatrix by remember {
+        mutableStateOf(viewportState.value.buildPointerEventToWorldMatrix())
+    }
+
+    LaunchedEffect(Unit) {
+        snapshotFlow { Pair(isNavigating, viewportState.value) }.collect { (navigating, vp) ->
+            if (!navigating) {
+                inkPointerToWorldMatrix = vp.buildPointerEventToWorldMatrix()
+            }
+        }
+    }
+
+    // Debounced high-res PDF viewport tile renderer for crystal-clear text at zoom > 1.6x (up to 10x)
+    LaunchedEffect(pages) {
+        snapshotFlow { Pair(isNavigating, viewportState.value) }.collectLatest { (navigating, vp) ->
+            if (vp.zoom <= 1.6f) {
+                if (highResTiles.isNotEmpty()) {
+                    val old = highResTiles
+                    highResTiles = emptyList()
+                    old.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
+                }
+                return@collectLatest
+            }
+            if (navigating) return@collectLatest
+
+            // Wait briefly for camera to settle before rendering crisp native-DPI tile
+            delay(110)
+
+            val newTiles = withContext(Dispatchers.IO) {
+                val results = mutableListOf<HighResPdfTile>()
+                val screenW = vp.viewportWidthPx
+                val screenH = vp.viewportHeightPx
+                if (screenW <= 0f || screenH <= 0f) return@withContext emptyList()
+
+                // Slight margin around screen so tiny adjustments stay crisp
+                val padX = screenW * 0.08f
+                val padY = screenH * 0.08f
+
+                pages.forEachIndexed { pageIndex, page ->
+                    if (!page.isPdfPage) return@forEachIndexed
+                    val pageTop = PageMetrics.pageTopWorld(pageIndex)
+                    val leftScreen = vp.worldToScreenX(0f)
+                    val rightScreen = vp.worldToScreenX(PageMetrics.PAGE_WIDTH)
+                    val topScreen = vp.worldToScreenY(pageTop)
+                    val bottomScreen = vp.worldToScreenY(pageTop + PageMetrics.PAGE_HEIGHT)
+
+                    val visLeft = maxOf(leftScreen, -padX)
+                    val visRight = minOf(rightScreen, screenW + padX)
+                    val visTop = maxOf(topScreen, -padY)
+                    val visBottom = minOf(bottomScreen, screenH + padY)
+
+                    if (visRight - visLeft < 24f || visBottom - visTop < 24f) {
+                        return@forEachIndexed
+                    }
+
+                    val canonLeft = vp.screenToWorldX(visLeft).coerceIn(0f, PageMetrics.PAGE_WIDTH)
+                    val canonRight = vp.screenToWorldX(visRight).coerceIn(0f, PageMetrics.PAGE_WIDTH)
+                    val canonTop = (vp.screenToWorldY(visTop) - pageTop)
+                        .coerceIn(0f, PageMetrics.PAGE_HEIGHT)
+                    val canonBottom = (vp.screenToWorldY(visBottom) - pageTop)
+                        .coerceIn(0f, PageMetrics.PAGE_HEIGHT)
+
+                    if (canonRight - canonLeft < 4f || canonBottom - canonTop < 4f) {
+                        return@forEachIndexed
+                    }
+
+                    // Match native screen pixel resolution, capped at 1440px longest side (~8 MB max)
+                    val rawW = (visRight - visLeft).coerceAtLeast(32f)
+                    val rawH = (visBottom - visTop).coerceAtLeast(32f)
+                    val maxDim = 1440f
+                    val downscale = minOf(1f, maxDim / maxOf(rawW, rawH))
+                    val tileW = (rawW * downscale).roundToInt().coerceAtLeast(32)
+                    val tileH = (rawH * downscale).roundToInt().coerceAtLeast(32)
+
+                    val canonRect = RectF(canonLeft, canonTop, canonRight, canonBottom)
+                    val bmp = PdfPageManager.renderPageRegionBitmap(
+                        pdfFilePath = page.pdfFilePath!!,
+                        pageIndex = page.pdfPageIndex!!,
+                        pageRectCanonical = canonRect,
+                        tileWidth = tileW,
+                        tileHeight = tileH,
+                    )
+                    if (bmp != null) {
+                        results.add(
+                            HighResPdfTile(
+                                pageIndex = pageIndex,
+                                pdfFilePath = page.pdfFilePath,
+                                pdfPageIndex = page.pdfPageIndex,
+                                canonicalRect = canonRect,
+                                bitmap = bmp,
+                            ),
+                        )
+                    }
+                    // Render at most 2 intersecting PDF pages simultaneously to keep RAM tight
+                    if (results.size >= 2) return@withContext results
+                }
+                results
+            }
+
+            val oldTiles = highResTiles
+            highResTiles = newTiles
+            oldTiles.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
+        }
+    }
 
     // Visual eraser indicator position (screen px)
     var eraserCursorPos by remember { mutableStateOf<Offset?>(null) }
 
     val latestPages by rememberUpdatedState(pages)
-    val latestViewport by rememberUpdatedState(viewport)
-    val latestOnViewportChange by rememberUpdatedState(onViewportChange)
     val latestOnStrokesAdded by rememberUpdatedState(onStrokesAdded)
     val latestOnEraseStart by rememberUpdatedState(onEraseStart)
     val latestOnEraseMove by rememberUpdatedState(onEraseMove)
     val latestOnEraseEnd by rememberUpdatedState(onEraseEnd)
     val latestOnInteraction by rememberUpdatedState(onCanvasInteraction)
 
-    val pointerToWorldMatrix = remember(
-        viewport.viewportWidthPx,
-        viewport.viewportHeightPx,
-        viewport.zoom,
-        viewport.panXPx,
-        viewport.scrollYPx,
-    ) {
-        viewport.buildPointerEventToWorldMatrix()
-    }
-
     Box(
         modifier = modifier
             .fillMaxSize()
             .onSizeChanged { size ->
                 if (size.width > 0 && size.height > 0) {
-                    val updated = latestViewport.copy(
+                    val current = viewportState.value
+                    val updated = current.copy(
                         viewportWidthPx = size.width.toFloat(),
                         viewportHeightPx = size.height.toFloat(),
                     ).clamped(latestPages.size)
-                    if (updated != latestViewport) {
-                        latestOnViewportChange(updated)
+                    if (updated != current) {
+                        viewportState.value = updated
+                        if (!isNavigating) {
+                            inkPointerToWorldMatrix = updated.buildPointerEventToWorldMatrix()
+                        }
                     }
                 }
             },
     ) {
-        // Layer 1: Multi-page white paper / PDF sheets + Dry ink strokes
+        // Layer 1: Multi-page white paper / PDF sheets + Dry ink strokes (Draw-phase only on pan/zoom!)
         Canvas(modifier = Modifier.fillMaxSize()) {
-            // Observe async PDF render completions
             @Suppress("UNUSED_VARIABLE")
             val currentPdfVersion = pdfRenderVersion
+            val tiles = highResTiles
 
+            // Reading viewportState.value ONLY inside Canvas draw scope skips Composition & Layout!
+            val vp = viewportState.value
             val nativeCanvas = drawContext.canvas.nativeCanvas
             val canvasBounds = drawContext.size.toRect()
-            val vp = viewport
 
             pages.forEachIndexed { pageIndex, page ->
-                val topScreenY = vp.worldToScreenY(PageMetrics.pageTopWorld(pageIndex))
-                val bottomScreenY = vp.worldToScreenY(
-                    PageMetrics.pageTopWorld(pageIndex) + PageMetrics.PAGE_HEIGHT,
-                )
+                val pageTopWorld = PageMetrics.pageTopWorld(pageIndex)
+                val topScreenY = vp.worldToScreenY(pageTopWorld)
+                val bottomScreenY = vp.worldToScreenY(pageTopWorld + PageMetrics.PAGE_HEIGHT)
 
-                // Cull off-screen pages for smooth 60/120fps scrolling
+                // Cull off-screen pages for locked 60/120fps scrolling
                 if (bottomScreenY < -80f || topScreenY > size.height + 80f) {
                     return@forEachIndexed
                 }
@@ -200,21 +325,39 @@ fun MultiPageInkCanvas(
                             pdfDestRect.set(leftScreenX, topScreenY, rightScreenX, bottomScreenY)
                             drawBitmap(pdfBitmap, null, pdfDestRect, pdfBitmapPaint)
                         } else {
-                            // Draw white placeholder while page renders asynchronously
                             concat(matrix)
                             PaperBackgroundDrawer.drawPageBackground(this, PaperStyle.BLANK)
-                            pdfCache.requestRender(pdfPath, pdfIdx, pdfRenderScope) {
+                            pdfCache.requestRender(pdfPath, pdfIdx, coroutineScope) {
                                 pdfRenderVersion++
                             }
                         }
+
+                        // Overlay razor-sharp viewport tile when zoomed in
+                        val matchingTile = tiles.firstOrNull {
+                            it.pageIndex == pageIndex &&
+                                it.pdfFilePath == pdfPath &&
+                                it.pdfPageIndex == pdfIdx &&
+                                !it.bitmap.isRecycled
+                        }
+                        if (matchingTile != null) {
+                            val r = matchingTile.canonicalRect
+                            tileDestRect.set(
+                                vp.worldToScreenX(r.left),
+                                vp.worldToScreenY(pageTopWorld + r.top),
+                                vp.worldToScreenX(r.right),
+                                vp.worldToScreenY(pageTopWorld + r.bottom),
+                            )
+                            drawBitmap(matchingTile.bitmap, null, tileDestRect, pdfBitmapPaint)
+                        }
                     }
-                    // Prefetch next PDF page smoothly if adjacent
+
+                    // Prefetch adjacent PDF page smoothly
                     pages.getOrNull(pageIndex + 1)?.let { nextPage ->
                         if (nextPage.isPdfPage) {
                             pdfCache.requestRender(
                                 nextPage.pdfFilePath!!,
                                 nextPage.pdfPageIndex!!,
-                                pdfRenderScope,
+                                coroutineScope,
                             ) {
                                 pdfRenderVersion++
                             }
@@ -310,7 +453,6 @@ fun MultiPageInkCanvas(
                                     break
                                 }
                                 if (pressed.size >= 2) {
-                                    // Yield to 2-finger pinch/scroll handler
                                     if (isDraggingErase) {
                                         latestOnEraseEnd()
                                         eraserCursorPos = null
@@ -321,7 +463,7 @@ fun MultiPageInkCanvas(
                                 val change = pressed.first()
                                 if (change.isConsumed) continue
 
-                                val vp = latestViewport
+                                val vp = viewportState.value
                                 val worldX = vp.screenToWorldX(change.position.x)
                                 val worldY = vp.screenToWorldY(change.position.y)
                                 eraserCursorPos = change.position
@@ -340,53 +482,111 @@ fun MultiPageInkCanvas(
             )
         } else {
             InProgressStrokes(
-                defaultBrush = if (isInkHidden || isMultiTouchActive) null else currentBrush,
+                defaultBrush = if (isInkHidden || isNavigating) null else currentBrush,
                 nextBrush = {
-                    if (isInkHidden || isMultiTouchActive) null else onGetNextBrush()
+                    if (isInkHidden || isNavigating) null else onGetNextBrush()
                 },
-                pointerEventToWorldTransform = pointerToWorldMatrix,
+                pointerEventToWorldTransform = inkPointerToWorldMatrix,
                 textureBitmapStore = textureStore,
                 onStrokesFinished = { finishedWorldStrokes ->
                     val now = SystemClock.uptimeMillis()
-                    val nearMultiTouch = (now - lastMultiTouchTimeMs) < 200L
+                    val nearMultiTouch = (now - lastMultiTouchTimeMs) < 220L
                     val validStrokes = finishedWorldStrokes.filter { stroke ->
-                        // Ignore accidental tiny dots caused by starting a 2-finger pinch
-                        !(nearMultiTouch && stroke.inputs.size <= 4)
+                        !(nearMultiTouch && stroke.inputs.size <= 5)
                     }
                     if (validStrokes.isEmpty()) return@InProgressStrokes
 
                     val localized = validStrokes.map { stroke ->
                         localizeWorldStrokeToPage(stroke, latestPages.size)
                     }
-                    // Synchronously add to Snapshot State before returning to prevent 1-frame flicker
                     pendingStrokes = pendingStrokes + localized
                     latestOnStrokesAdded(localized)
                 },
             )
         }
 
-        // Layer 3: Coexisting 2-finger Pinch-to-Zoom & 2-finger Pan/Scroll
-        // Placed AFTER InProgressStrokes so it is hit-tested first and shares 1-finger events down.
+        // Layer 3: Ultra-responsive 2-finger Pinch-to-Zoom & Pan + Momentum Fling
+        // Placed AFTER InProgressStrokes so it observes Initial pass first and shares 1-finger ink down.
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInputWithSiblingFallthrough {
+                    val velocityTracker = VelocityTracker()
                     awaitEachGesture {
                         var inTwoFingerGesture = false
+                        var consumedStopFlingTap = false
+                        velocityTracker.resetTracking()
+
                         while (true) {
                             val event = awaitPointerEvent(PointerEventPass.Initial)
                             val pressed = event.changes.filter { it.pressed }
+
                             if (pressed.isEmpty()) {
                                 if (inTwoFingerGesture) {
-                                    isMultiTouchActive = false
                                     lastMultiTouchTimeMs = SystemClock.uptimeMillis()
+                                    val velocity = velocityTracker.calculateVelocity()
+                                    val speed = hypot(velocity.x, velocity.y)
+                                    if (speed > 140f) {
+                                        // Smooth Google-Drive-style momentum glide on 2-finger flick
+                                        flingJob?.cancel()
+                                        flingJob = coroutineScope.launch {
+                                            try {
+                                                val anim = Animatable(Offset.Zero, Offset.VectorConverter)
+                                                var prevVal = Offset.Zero
+                                                val decay = exponentialDecay<Offset>(
+                                                    frictionMultiplier = 1.65f,
+                                                    absVelocityThreshold = 25f,
+                                                )
+                                                anim.animateDecay(
+                                                    initialVelocity = Offset(velocity.x, velocity.y),
+                                                    animationSpec = decay,
+                                                ) {
+                                                    val delta = value - prevVal
+                                                    prevVal = value
+                                                    val cur = viewportState.value
+                                                    viewportState.value = cur.copy(
+                                                        panXPx = cur.panXPx + delta.x,
+                                                        scrollYPx = cur.scrollYPx - delta.y,
+                                                    ).clamped(latestPages.size)
+                                                }
+                                            } finally {
+                                                isNavigating = false
+                                                inkPointerToWorldMatrix =
+                                                    viewportState.value.buildPointerEventToWorldMatrix()
+                                            }
+                                        }
+                                    } else {
+                                        isNavigating = false
+                                        inkPointerToWorldMatrix =
+                                            viewportState.value.buildPointerEventToWorldMatrix()
+                                    }
+                                } else if (consumedStopFlingTap) {
+                                    isNavigating = false
+                                    inkPointerToWorldMatrix =
+                                        viewportState.value.buildPointerEventToWorldMatrix()
                                 }
                                 break
                             }
 
+                            // If a momentum fling is currently gliding and user touches the screen,
+                            // immediately catch & stop the glide cleanly without leaving a stray dot
+                            if (!inTwoFingerGesture && !consumedStopFlingTap && flingJob?.isActive == true) {
+                                flingJob?.cancel()
+                                flingJob = null
+                                if (pressed.size == 1) {
+                                    consumedStopFlingTap = true
+                                    event.changes.forEach { it.consume() }
+                                    continue
+                                }
+                            }
+
+                            if (consumedStopFlingTap && pressed.size == 1) {
+                                event.changes.forEach { it.consume() }
+                                continue
+                            }
+
                             if (pressed.size == 1 && !inTwoFingerGesture) {
-                                // Notify UI (e.g. dismiss tool popover) without consuming so ink draws
-                                if (!event.changes.first().previousPressed) {
+                                if (!pressed.first().previousPressed) {
                                     latestOnInteraction()
                                 }
                                 continue
@@ -394,22 +594,35 @@ fun MultiPageInkCanvas(
 
                             if (pressed.size >= 2) {
                                 if (!inTwoFingerGesture) {
+                                    flingJob?.cancel()
+                                    flingJob = null
                                     inTwoFingerGesture = true
-                                    isMultiTouchActive = true
+                                    consumedStopFlingTap = false
+                                    isNavigating = true
                                     lastMultiTouchTimeMs = SystemClock.uptimeMillis()
+                                    velocityTracker.resetTracking()
                                     latestOnInteraction()
                                 }
 
-                                val zoomDelta = event.calculateZoom()
-                                val prevCentroid = event.calculateCentroid(useCurrent = false)
-                                val currCentroid = event.calculateCentroid(useCurrent = true)
+                                // Compute centroid & pinch ratio ONLY across pointers active in both frames
+                                // so landing finger #2 never causes a 1st-frame position jump!
+                                val continuous = pressed.filter { it.previousPressed }
+                                if (continuous.size >= 2) {
+                                    val prevCentroid = averagePosition(continuous, useCurrent = false)
+                                    val currCentroid = averagePosition(continuous, useCurrent = true)
+                                    val prevSpan = averageSpread(continuous, prevCentroid, useCurrent = false)
+                                    val currSpan = averageSpread(continuous, currCentroid, useCurrent = true)
 
-                                val vp = latestViewport
-                                val newZoom = (vp.zoom * zoomDelta)
-                                    .coerceIn(PageMetrics.MIN_ZOOM, PageMetrics.MAX_ZOOM)
+                                    val zoomDelta = if (prevSpan > 8f && currSpan > 8f) {
+                                        (currSpan / prevSpan).coerceIn(0.75f, 1.35f)
+                                    } else {
+                                        1f
+                                    }
 
-                                if (prevCentroid != Offset.Unspecified && currCentroid != Offset.Unspecified) {
-                                    // Keep the world point under the fingers anchored 1:1 during pinch & pan
+                                    val vp = viewportState.value
+                                    val newZoom = (vp.zoom * zoomDelta)
+                                        .coerceIn(PageMetrics.MIN_ZOOM, PageMetrics.MAX_ZOOM)
+
                                     val worldXBefore = vp.screenToWorldX(prevCentroid.x)
                                     val worldYBefore = vp.screenToWorldY(prevCentroid.y)
 
@@ -423,18 +636,34 @@ fun MultiPageInkCanvas(
                                     val newPanX = desiredOffsetX - newCenterOffsetX
                                     val newScrollY = PageMetrics.TOP_MARGIN_WORLD * vp.baseScale - desiredOffsetY
 
-                                    latestOnViewportChange(
-                                        vp.copy(
-                                            zoom = newZoom,
-                                            panXPx = newPanX,
-                                            scrollYPx = newScrollY,
-                                        ).clamped(latestPages.size),
+                                    viewportState.value = vp.copy(
+                                        zoom = newZoom,
+                                        panXPx = newPanX,
+                                        scrollYPx = newScrollY,
+                                    ).clamped(latestPages.size)
+
+                                    velocityTracker.addPosition(
+                                        continuous.first().uptimeMillis,
+                                        currCentroid,
                                     )
                                 }
 
                                 event.changes.forEach { it.consume() }
-                            } else if (inTwoFingerGesture) {
-                                // Keep consuming remaining finger until lifted so it doesn't leave a mark
+                            } else if (inTwoFingerGesture && pressed.size == 1) {
+                                // Smoothly allow dragging with the remaining finger until fully lifted
+                                val remaining = pressed.first()
+                                if (remaining.previousPressed) {
+                                    val dx = remaining.position.x - remaining.previousPosition.x
+                                    val dy = remaining.position.y - remaining.previousPosition.y
+                                    if (dx != 0f || dy != 0f) {
+                                        val vp = viewportState.value
+                                        viewportState.value = vp.copy(
+                                            panXPx = vp.panXPx + dx,
+                                            scrollYPx = vp.scrollYPx - dy,
+                                        ).clamped(latestPages.size)
+                                    }
+                                    velocityTracker.addPosition(remaining.uptimeMillis, remaining.position)
+                                }
                                 event.changes.forEach { it.consume() }
                             }
                         }
@@ -442,4 +671,32 @@ fun MultiPageInkCanvas(
                 },
         )
     }
+}
+
+private fun averagePosition(
+    changes: List<PointerInputChange>,
+    useCurrent: Boolean,
+): Offset {
+    var sumX = 0f
+    var sumY = 0f
+    for (i in changes.indices) {
+        val pos = if (useCurrent) changes[i].position else changes[i].previousPosition
+        sumX += pos.x
+        sumY += pos.y
+    }
+    val inv = 1f / changes.size
+    return Offset(sumX * inv, sumY * inv)
+}
+
+private fun averageSpread(
+    changes: List<PointerInputChange>,
+    centroid: Offset,
+    useCurrent: Boolean,
+): Float {
+    var sumDist = 0f
+    for (i in changes.indices) {
+        val pos = if (useCurrent) changes[i].position else changes[i].previousPosition
+        sumDist += hypot(pos.x - centroid.x, pos.y - centroid.y)
+    }
+    return sumDist / changes.size
 }
