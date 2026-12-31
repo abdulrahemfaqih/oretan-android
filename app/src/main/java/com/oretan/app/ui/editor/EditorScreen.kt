@@ -51,6 +51,7 @@ import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.ZoomOutMap
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.UnfoldMore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -174,16 +175,9 @@ fun EditorScreen(
             EditorTopBar(
                 title = uiState.title,
                 isSaving = uiState.isSaving || uiState.isExporting,
-                isToolbarVisible = isToolbarVisible,
                 isZoomed = viewport.zoom > 1.04f,
                 onBackClick = handleExit,
                 onTitleClick = { showRenameDialog = true },
-                onToggleToolbarClick = {
-                    isToolbarVisible = !isToolbarVisible
-                    if (!isToolbarVisible) {
-                        activePopover = ActivePopover.NONE
-                    }
-                },
                 onSaveClick = { viewModel.saveNow(showToast = true) },
                 showMenu = showOverflowMenu,
                 onMenuToggle = { showOverflowMenu = it },
@@ -270,6 +264,35 @@ fun EditorScreen(
                     modifier = Modifier.fillMaxSize(),
                 )
 
+                // Subtle small floating button in bottom-right corner when toolbar is hidden
+                AnimatedVisibility(
+                    visible = !isToolbarVisible,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .navigationBarsPadding()
+                        .padding(end = 14.dp, bottom = 18.dp),
+                ) {
+                    Surface(
+                        onClick = { isToolbarVisible = true },
+                        color = OretanColors.SurfaceElevated.copy(alpha = 0.84f),
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, OretanColors.BorderSubtle),
+                        shadowElevation = 6.dp,
+                        modifier = Modifier.size(42.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Outlined.Draw,
+                                contentDescription = "Tampilkan toolbar",
+                                tint = OretanColors.TextPrimary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                }
+
                 // Quick "+ Kertas" floating button — hides cleanly together with bottom toolbar
                 AnimatedVisibility(
                     visible = isToolbarVisible,
@@ -299,7 +322,7 @@ fun EditorScreen(
                     }
                 }
 
-                // Bottom floating dark pill toolbar + settings popover (can be 100% hidden from top bar)
+                // Bottom floating dark pill toolbar + settings popover
                 AnimatedVisibility(
                     visible = isToolbarVisible,
                     enter = fadeIn() + slideInVertically { it },
@@ -307,7 +330,7 @@ fun EditorScreen(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .navigationBarsPadding()
-                        .padding(bottom = 18.dp, start = 16.dp, end = 16.dp),
+                        .padding(bottom = 18.dp, start = 12.dp, end = 12.dp),
                 ) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -391,6 +414,10 @@ fun EditorScreen(
                                 activePopover = ActivePopover.NONE
                                 viewModel.toggleInkVisibility()
                             },
+                            onHideToolbarClick = {
+                                activePopover = ActivePopover.NONE
+                                isToolbarVisible = false
+                            },
                         )
                     }
                 }
@@ -427,11 +454,9 @@ fun EditorScreen(
 private fun EditorTopBar(
     title: String,
     isSaving: Boolean,
-    isToolbarVisible: Boolean,
     isZoomed: Boolean,
     onBackClick: () -> Unit,
     onTitleClick: () -> Unit,
-    onToggleToolbarClick: () -> Unit,
     onSaveClick: () -> Unit,
     showMenu: Boolean,
     onMenuToggle: (Boolean) -> Unit,
@@ -469,7 +494,7 @@ private fun EditorTopBar(
             Text(
                 text = title,
                 color = OretanColors.TextPrimary,
-                fontSize = 17.sp,
+                fontSize = 18.sp,
                 fontWeight = FontWeight.Normal,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -480,28 +505,9 @@ private fun EditorTopBar(
                     .padding(horizontal = 6.dp, vertical = 8.dp),
             )
 
-            // Toggle bottom drawing toolbar visibility (100% clean canvas when hidden)
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(CircleShape)
-                    .background(
-                        if (isToolbarVisible) OretanColors.SurfaceHighlight else Color.Transparent,
-                    )
-                    .clickable(onClick = onToggleToolbarClick),
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.Draw,
-                    contentDescription = if (isToolbarVisible) "Sembunyikan toolbar" else "Tampilkan toolbar",
-                    tint = if (isToolbarVisible) OretanColors.TextPrimary else OretanColors.TextSecondary,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
+            Spacer(modifier = Modifier.width(10.dp))
 
-            Spacer(modifier = Modifier.width(8.dp))
-
-            // Minimalist light pill Save button matching Google Drive's "Simpan salinan" button
+            // Minimalist light pill Save button matching Google Drive's clean top bar
             Surface(
                 onClick = onSaveClick,
                 enabled = !isSaving,
@@ -509,7 +515,7 @@ private fun EditorTopBar(
                 shape = RoundedCornerShape(22.dp),
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 15.dp, vertical = 8.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -721,6 +727,7 @@ private fun FloatingInkToolbar(
     onUndoClick: () -> Unit,
     onRedoClick: () -> Unit,
     onToggleVisibilityClick: () -> Unit,
+    onHideToolbarClick: () -> Unit,
 ) {
     Surface(
         color = OretanColors.SurfaceElevated,
@@ -729,9 +736,9 @@ private fun FloatingInkToolbar(
         shadowElevation = 12.dp,
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             // 1. Pen tool with active color bar underneath
             ToolbarToolButton(
@@ -784,6 +791,21 @@ private fun FloatingInkToolbar(
                 highlighted = isInkHidden,
                 onClick = onToggleVisibilityClick,
             )
+
+            // Subtle divider + 7. Collapse toolbar
+            Box(
+                modifier = Modifier
+                    .padding(horizontal = 2.dp)
+                    .width(1.dp)
+                    .height(22.dp)
+                    .background(OretanColors.BorderSubtle),
+            )
+            ToolbarIconAction(
+                icon = Icons.Rounded.KeyboardArrowDown,
+                contentDescription = "Sembunyikan toolbar",
+                enabled = true,
+                onClick = onHideToolbarClick,
+            )
         }
     }
 }
@@ -799,7 +821,7 @@ private fun ToolbarToolButton(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(46.dp)
+            .size(43.dp)
             .clip(CircleShape)
             .background(if (isSelected) OretanColors.SurfaceHighlight else Color.Transparent)
             .clickable(onClick = onClick),
@@ -812,14 +834,14 @@ private fun ToolbarToolButton(
                 imageVector = icon,
                 contentDescription = contentDescription,
                 tint = OretanColors.TextPrimary,
-                modifier = Modifier.size(21.dp),
+                modifier = Modifier.size(20.dp),
             )
             if (indicatorColor != null) {
                 Spacer(modifier = Modifier.height(3.dp))
                 val isVeryDark = indicatorColor.luminance() < 0.08f
                 Box(
                     modifier = Modifier
-                        .width(20.dp)
+                        .width(19.dp)
                         .height(3.5.dp)
                         .clip(RoundedCornerShape(2.dp))
                         .background(indicatorColor)
@@ -851,7 +873,7 @@ private fun ToolbarIconAction(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(44.dp)
+            .size(41.dp)
             .clip(CircleShape)
             .background(if (highlighted) OretanColors.SurfaceHighlight else Color.Transparent)
             .clickable(enabled = enabled, onClick = onClick),
@@ -860,7 +882,7 @@ private fun ToolbarIconAction(
             imageVector = icon,
             contentDescription = contentDescription,
             tint = if (enabled) OretanColors.TextPrimary else OretanColors.TextMuted,
-            modifier = Modifier.size(22.dp),
+            modifier = Modifier.size(21.dp),
         )
     }
 }
