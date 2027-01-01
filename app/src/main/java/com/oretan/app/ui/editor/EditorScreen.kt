@@ -153,10 +153,10 @@ fun EditorScreen(
     var textDialogRequest by remember { mutableStateOf<TextDialogRequest?>(null) }
 
     val handleExit = {
-        if (uiState.selectedImageId != null) {
-            viewModel.clearImageSelection()
-        } else {
-            viewModel.saveNow(showToast = false) {
+        when {
+            uiState.selectedImageId != null -> viewModel.clearImageSelection()
+            uiState.blockSelection != null -> viewModel.clearBlockSelection()
+            else -> viewModel.saveNow(showToast = false) {
                 onNavigateBack()
             }
         }
@@ -324,6 +324,7 @@ fun EditorScreen(
                     isInkHidden = uiState.isInkHidden,
                     selectedImagePageIndex = uiState.selectedImagePageIndex,
                     selectedImageId = uiState.selectedImageId,
+                    blockSelection = uiState.blockSelection,
                     onStrokesAdded = { viewModel.onStrokesAdded(it) },
                     onEraseStart = { x, y -> viewModel.startErase(x, y) },
                     onEraseMove = { x, y -> viewModel.eraseAt(x, y) },
@@ -347,6 +348,12 @@ fun EditorScreen(
                         viewModel.transformImageLive(pageIdx, itemId, nx, ny, nw, nh)
                     },
                     onCommitImageTransform = { viewModel.commitImageTransform() },
+                    onSelectBlockInRect = { pageIdx, l, t, r, b ->
+                        activePopover = ActivePopover.NONE
+                        viewModel.selectBlockInRect(pageIdx, l, t, r, b)
+                    },
+                    onClearBlockSelection = { viewModel.clearBlockSelection() },
+                    onCommitBlockMove = { dx, dy -> viewModel.commitBlockMove(dx, dy) },
                     onCanvasInteraction = {
                         if (activePopover != ActivePopover.NONE) {
                             activePopover = ActivePopover.NONE
@@ -354,6 +361,8 @@ fun EditorScreen(
                     },
                     modifier = Modifier.fillMaxSize(),
                 )
+
+                val hasActiveSelection = uiState.selectedImageId != null || uiState.blockSelection != null
 
                 // Right-edge white floating scroll handle (reads viewportState in placement phase only)
                 RightEdgeScrollHandle(
@@ -363,7 +372,7 @@ fun EditorScreen(
                     modifier = Modifier.fillMaxSize(),
                 )
 
-                // Compact floating action bar ONLY when an image is actively selected for move/resize
+                // Compact floating action bar ONLY when an image is actively selected for move/resize/crop
                 AnimatedVisibility(
                     visible = uiState.selectedImageId != null,
                     enter = fadeIn() + slideInVertically { it / 2 },
@@ -452,9 +461,80 @@ fun EditorScreen(
                     }
                 }
 
+                // Minimalist floating action bar (Hapus & Selesai) ONLY when a block of strokes/texts is selected
+                AnimatedVisibility(
+                    visible = uiState.blockSelection != null && uiState.selectedImageId == null,
+                    enter = fadeIn() + slideInVertically { it / 2 },
+                    exit = fadeOut() + slideOutVertically { it / 2 },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(
+                            bottom = if (isToolbarVisible) 92.dp else 22.dp,
+                            start = 16.dp,
+                            end = 16.dp,
+                        ),
+                ) {
+                    Surface(
+                        color = OretanColors.SurfaceElevated,
+                        shape = RoundedCornerShape(28.dp),
+                        border = BorderStroke(1.dp, OretanColors.BorderSubtle),
+                        shadowElevation = 8.dp,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            TextButton(
+                                onClick = { viewModel.deleteBlockSelection() },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.DeleteOutline,
+                                    contentDescription = "Hapus blok terpilih",
+                                    tint = OretanColors.Danger,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Hapus",
+                                    color = OretanColors.Danger,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                            Surface(
+                                onClick = { viewModel.clearBlockSelection() },
+                                color = OretanColors.PillLight,
+                                shape = RoundedCornerShape(20.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = "Selesai seleksi blok",
+                                        tint = OretanColors.PillLightText,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = "Selesai",
+                                        color = OretanColors.PillLightText,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Subtle small floating button in bottom-right corner when toolbar is hidden
                 AnimatedVisibility(
-                    visible = !isToolbarVisible && uiState.selectedImageId == null,
+                    visible = !isToolbarVisible && !hasActiveSelection,
                     enter = fadeIn(),
                     exit = fadeOut(),
                     modifier = Modifier
@@ -483,7 +563,7 @@ fun EditorScreen(
 
                 // Quick "+ Kertas" floating button — inserts blank scratch sheet right after active page
                 AnimatedVisibility(
-                    visible = isToolbarVisible && uiState.selectedImageId == null,
+                    visible = isToolbarVisible && !hasActiveSelection,
                     enter = fadeIn() + slideInVertically { it / 2 },
                     exit = fadeOut() + slideOutVertically { it / 2 },
                     modifier = Modifier
@@ -524,7 +604,7 @@ fun EditorScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         AnimatedVisibility(
-                            visible = activePopover != ActivePopover.NONE && uiState.selectedImageId == null,
+                            visible = activePopover != ActivePopover.NONE && !hasActiveSelection,
                             enter = fadeIn() + slideInVertically { it / 3 },
                             exit = fadeOut() + slideOutVertically { it / 3 },
                         ) {

@@ -2,9 +2,14 @@ package com.oretan.app.ink
 
 import android.graphics.Matrix as AndroidMatrix
 import androidx.compose.ui.graphics.Matrix as ComposeMatrix
+import androidx.ink.geometry.AffineTransform
+import androidx.ink.geometry.ImmutableBox
+import androidx.ink.geometry.ImmutableVec
+import androidx.ink.geometry.Intersection.intersects
 import androidx.ink.strokes.MutableStrokeInputBatch
 import androidx.ink.strokes.Stroke
 import androidx.ink.strokes.StrokeInput
+import kotlin.math.abs
 
 /**
  * Canonical multi-page A4 coordinate system.
@@ -147,14 +152,23 @@ fun localizeWorldStrokeToPage(stroke: Stroke, pageCount: Int): Pair<Int, Stroke>
         return pageIndex to stroke
     }
 
+    return pageIndex to translateStroke(stroke, dx = 0f, dy = -pageTop)
+}
+
+/**
+ * Translates all input points of a Jetpack Ink [Stroke] by ([dx], [dy]) in page-local coordinates,
+ * preserving brush properties, pressure, tilt, and orientation.
+ */
+fun translateStroke(stroke: Stroke, dx: Float, dy: Float): Stroke {
+    if (abs(dx) < 0.01f && abs(dy) < 0.01f) return stroke
     val shiftedInputs = MutableStrokeInputBatch()
     val reusable = StrokeInput()
     for (i in 0 until stroke.inputs.size) {
         stroke.inputs.populate(i, reusable)
         shiftedInputs.add(
             type = reusable.toolType,
-            x = reusable.x,
-            y = reusable.y - pageTop,
+            x = reusable.x + dx,
+            y = reusable.y + dy,
             elapsedTimeMillis = reusable.elapsedTimeMillis,
             strokeUnitLengthCm = reusable.strokeUnitLengthCm,
             pressure = reusable.pressure,
@@ -162,6 +176,43 @@ fun localizeWorldStrokeToPage(stroke: Stroke, pageCount: Int): Pair<Int, Stroke>
             orientationRadians = reusable.orientationRadians,
         )
     }
+    return Stroke(brush = stroke.brush, inputs = shiftedInputs)
+}
 
-    return pageIndex to Stroke(brush = stroke.brush, inputs = shiftedInputs)
+/**
+ * Tests whether a [Stroke] intersects the canonical page-local rectangle ([left], [top], [right], [bottom]),
+ * using fast bounding-box rejection followed by exact Jetpack Ink mesh-to-box intersection.
+ */
+fun strokeIntersectsRect(
+    stroke: Stroke,
+    left: Float,
+    top: Float,
+    right: Float,
+    bottom: Float,
+): Boolean {
+    val minX = minOf(left, right)
+    val maxX = maxOf(left, right)
+    val minY = minOf(top, bottom)
+    val maxY = maxOf(top, bottom)
+
+    val bounds = stroke.shape.computeBoundingBox()
+    if (bounds != null) {
+        if (bounds.xMax < minX || bounds.xMin > maxX || bounds.yMax < minY || bounds.yMin > maxY) {
+            return false
+        }
+        if (bounds.xMin >= minX && bounds.xMax <= maxX && bounds.yMin >= minY && bounds.yMax <= maxY) {
+            return true
+        }
+        val box = ImmutableBox.fromTwoPoints(ImmutableVec(minX, minY), ImmutableVec(maxX, maxY))
+        return stroke.shape.intersects(box, AffineTransform.IDENTITY)
+    }
+
+    if (stroke.inputs.size > 0) {
+        val pt = StrokeInput()
+        for (i in 0 until stroke.inputs.size) {
+            stroke.inputs.populate(i, pt)
+            if (pt.x in minX..maxX && pt.y in minY..maxY) return true
+        }
+    }
+    return false
 }

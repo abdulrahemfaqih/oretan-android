@@ -22,8 +22,11 @@ import com.oretan.app.data.NoteTextItem
 import com.oretan.app.data.PaperStyle
 import com.oretan.app.ink.InkExporter
 import com.oretan.app.ink.PageMetrics
+import com.oretan.app.ink.PageTextRenderer
 import com.oretan.app.ink.ToolConfig
 import com.oretan.app.ink.ToolMode
+import com.oretan.app.ink.strokeIntersectsRect
+import com.oretan.app.ink.translateStroke
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -34,6 +37,20 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlin.math.abs
+
+data class BlockSelectionState(
+    val pageIndex: Int,
+    val strokeIndices: Set<Int>,
+    val textIds: Set<String>,
+    val boundsLeft: Float,
+    val boundsTop: Float,
+    val boundsRight: Float,
+    val boundsBottom: Float,
+) {
+    val isEmpty: Boolean
+        get() = strokeIndices.isEmpty() && textIds.isEmpty()
+}
 
 data class EditorUiState(
     val isLoading: Boolean = true,
@@ -43,6 +60,7 @@ data class EditorUiState(
     val toolConfig: ToolConfig = ToolConfig(),
     val selectedImagePageIndex: Int? = null,
     val selectedImageId: String? = null,
+    val blockSelection: BlockSelectionState? = null,
     val isInkHidden: Boolean = false,
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
@@ -153,6 +171,7 @@ class EditorViewModel(
                 pages = snapshot,
                 selectedImagePageIndex = null,
                 selectedImageId = null,
+                blockSelection = null,
                 canUndo = historyIndex > 0,
                 canRedo = historyIndex < history.size - 1,
             )
@@ -169,6 +188,7 @@ class EditorViewModel(
                 pages = snapshot,
                 selectedImagePageIndex = null,
                 selectedImageId = null,
+                blockSelection = null,
                 canUndo = historyIndex > 0,
                 canRedo = historyIndex < history.size - 1,
             )
@@ -184,6 +204,7 @@ class EditorViewModel(
                 toolConfig = updated,
                 selectedImagePageIndex = null,
                 selectedImageId = null,
+                blockSelection = null,
                 isInkHidden = false, // Automatically show ink when picking a drawing tool
             )
         }
@@ -545,6 +566,7 @@ class EditorViewModel(
                         it.copy(
                             selectedImagePageIndex = pageIdx,
                             selectedImageId = newItem.id,
+                            blockSelection = null,
                             isInkHidden = false,
                         )
                     }
@@ -566,6 +588,7 @@ class EditorViewModel(
             it.copy(
                 selectedImagePageIndex = pageIndex,
                 selectedImageId = itemId,
+                blockSelection = null,
             )
         }
     }
@@ -719,6 +742,157 @@ class EditorViewModel(
         pushHistory(newPages)
     }
 
+    fun selectBlockInRect(
+        pageIndex: Int,
+        rectLeft: Float,
+        rectTop: Float,
+        rectRight: Float,
+        rectBottom: Float,
+    ) {
+        val page = _uiState.value.pages.getOrNull(pageIndex) ?: return
+        val minX = minOf(rectLeft, rectRight)
+        val maxX = maxOf(rectLeft, rectRight)
+        val minY = minOf(rectTop, rectBottom)
+        val maxY = maxOf(rectTop, rectBottom)
+
+        // Ignore accidental tiny taps without dragging out a block
+        if (maxX - minX < 10f && maxY - minY < 10f) {
+            clearBlockSelection()
+            return
+        }
+
+        val hitStrokeIndices = LinkedHashSet<Int>()
+        val hitTextIds = LinkedHashSet<String>()
+        var unionL = Float.POSITIVE_INFINITY
+        var unionT = Float.POSITIVE_INFINITY
+        var unionR = Float.NEGATIVE_INFINITY
+        var unionB = Float.NEGATIVE_INFINITY
+
+        page.strokes.forEachIndexed { idx, stroke ->
+            if (strokeIntersectsRect(stroke, minX, minY, maxX, maxY)) {
+                hitStrokeIndices.add(idx)
+                val b = stroke.shape.computeBoundingBox()
+                if (b != null) {
+                    unionL = minOf(unionL, b.xMin)
+                    unionT = minOf(unionT, b.yMin)
+                    unionR = maxOf(unionR, b.xMax)
+                    unionB = maxOf(unionB, b.yMax)
+                }
+            }
+        }
+
+        page.texts.forEach { textItem ->
+            val tb = PageTextRenderer.measureTextBounds(textItem, padding = 4f)
+            val overlaps = tb.right >= minX && tb.left <= maxX && tb.bottom >= minY && tb.top <= maxY
+            if (overlaps) {
+                hitTextIds.add(textItem.id)
+                unionL = minOf(unionL, tb.left)
+                unionT = minOf(unionT, tb.top)
+                unionR = maxOf(unionR, tb.right)
+                unionB = maxOf(unionB, tb.bottom)
+            }
+        }
+
+        if (hitStrokeIndices.isEmpty() && hitTextIds.isEmpty()) {
+            clearBlockSelection()
+            return
+        }
+
+        val pad = 12f
+        val safeL = if (unionL.isFinite()) (unionL - pad).coerceIn(0f, PageMetrics.PAGE_WIDTH) else minX
+        val safeT = if (unionT.isFinite()) (unionT - pad).coerceIn(0f, PageMetrics.PAGE_HEIGHT) else minY
+        val safeR = if (unionR.isFinite()) (unionR + pad).coerceIn(safeL + 24f, PageMetrics.PAGE_WIDTH) else maxX
+        val safeB = if (unionB.isFinite()) (unionB + pad).coerceIn(safeT + 24f, PageMetrics.PAGE_HEIGHT) else maxY
+
+        _uiState.update {
+            it.copy(
+                selectedImagePageIndex = null,
+                selectedImageId = null,
+                blockSelection = BlockSelectionState(
+                    pageIndex = pageIndex,
+                    strokeIndices = hitStrokeIndices,
+                    textIds = hitTextIds,
+                    boundsLeft = safeL,
+                    boundsTop = safeT,
+                    boundsRight = safeR,
+                    boundsBottom = safeB,
+                ),
+            )
+        }
+    }
+
+    fun clearBlockSelection() {
+        if (_uiState.value.blockSelection != null) {
+            _uiState.update { it.copy(blockSelection = null) }
+        }
+    }
+
+    fun commitBlockMove(dx: Float, dy: Float) {
+        val sel = _uiState.value.blockSelection ?: return
+        if (abs(dx) < 0.5f && abs(dy) < 0.5f) return
+        val currentPages = _uiState.value.pages
+        if (sel.pageIndex !in currentPages.indices) return
+
+        val clampedDx = dx.coerceIn(
+            -sel.boundsLeft + 4f,
+            (PageMetrics.PAGE_WIDTH - sel.boundsRight - 4f).coerceAtLeast(-sel.boundsLeft + 4f),
+        )
+        val clampedDy = dy.coerceIn(
+            -sel.boundsTop + 4f,
+            (PageMetrics.PAGE_HEIGHT - sel.boundsBottom - 4f).coerceAtLeast(-sel.boundsTop + 4f),
+        )
+        if (abs(clampedDx) < 0.5f && abs(clampedDy) < 0.5f) return
+
+        val newPages = currentPages.mapIndexed { idx, page ->
+            if (idx != sel.pageIndex) return@mapIndexed page
+            val movedStrokes = page.strokes.mapIndexed { sIdx, stroke ->
+                if (sIdx in sel.strokeIndices) {
+                    translateStroke(stroke, clampedDx, clampedDy)
+                } else {
+                    stroke
+                }
+            }
+            val movedTexts = page.texts.map { textItem ->
+                if (textItem.id in sel.textIds) {
+                    textItem.copy(
+                        x = (textItem.x + clampedDx).coerceIn(8f, PageMetrics.PAGE_WIDTH - 48f),
+                        y = (textItem.y + clampedDy).coerceIn(8f, PageMetrics.PAGE_HEIGHT - 32f),
+                    )
+                } else {
+                    textItem
+                }
+            }
+            page.copy(strokes = movedStrokes, texts = movedTexts)
+        }
+
+        _uiState.update {
+            it.copy(
+                blockSelection = sel.copy(
+                    boundsLeft = (sel.boundsLeft + clampedDx).coerceIn(0f, PageMetrics.PAGE_WIDTH),
+                    boundsTop = (sel.boundsTop + clampedDy).coerceIn(0f, PageMetrics.PAGE_HEIGHT),
+                    boundsRight = (sel.boundsRight + clampedDx).coerceIn(0f, PageMetrics.PAGE_WIDTH),
+                    boundsBottom = (sel.boundsBottom + clampedDy).coerceIn(0f, PageMetrics.PAGE_HEIGHT),
+                ),
+            )
+        }
+        pushHistory(newPages)
+    }
+
+    fun deleteBlockSelection() {
+        val sel = _uiState.value.blockSelection ?: return
+        val currentPages = _uiState.value.pages
+        if (sel.pageIndex !in currentPages.indices) return
+
+        val newPages = currentPages.mapIndexed { idx, page ->
+            if (idx != sel.pageIndex) return@mapIndexed page
+            val remainingStrokes = page.strokes.filterIndexed { sIdx, _ -> sIdx !in sel.strokeIndices }
+            val remainingTexts = page.texts.filterNot { it.id in sel.textIds }
+            page.copy(strokes = remainingStrokes, texts = remainingTexts)
+        }
+        _uiState.update { it.copy(blockSelection = null) }
+        pushHistory(newPages)
+    }
+
     fun clearPage(pageIndex: Int) {
         val currentPages = _uiState.value.pages
         if (pageIndex !in currentPages.indices) return
@@ -735,6 +909,7 @@ class EditorViewModel(
             it.copy(
                 selectedImagePageIndex = null,
                 selectedImageId = null,
+                blockSelection = null,
             )
         }
         pushHistory(newPages)
@@ -748,6 +923,13 @@ class EditorViewModel(
             return
         }
         val newPages = currentPages.toMutableList().apply { removeAt(pageIndex) }
+        _uiState.update {
+            it.copy(
+                selectedImagePageIndex = null,
+                selectedImageId = null,
+                blockSelection = null,
+            )
+        }
         pushHistory(newPages)
         _events.tryEmit(EditorEvent.ShowMessage("Halaman ${pageIndex + 1} dihapus"))
     }

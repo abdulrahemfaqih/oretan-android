@@ -94,6 +94,7 @@ fun MultiPageInkCanvas(
     isInkHidden: Boolean,
     selectedImagePageIndex: Int?,
     selectedImageId: String?,
+    blockSelection: BlockSelectionState?,
     onStrokesAdded: (List<Pair<Int, Stroke>>) -> Unit,
     onEraseStart: (Float, Float) -> Unit,
     onEraseMove: (Float, Float) -> Unit,
@@ -106,6 +107,9 @@ fun MultiPageInkCanvas(
     onClearImageSelection: () -> Unit,
     onTransformImageLive: (pageIndex: Int, itemId: String, newX: Float, newY: Float, newW: Float, newH: Float) -> Unit,
     onCommitImageTransform: () -> Unit,
+    onSelectBlockInRect: (pageIndex: Int, left: Float, top: Float, right: Float, bottom: Float) -> Unit,
+    onClearBlockSelection: () -> Unit,
+    onCommitBlockMove: (dx: Float, dy: Float) -> Unit,
     onCanvasInteraction: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -130,10 +134,12 @@ fun MultiPageInkCanvas(
 
     val multiplyPaint = remember { Paint().apply { blendMode = BlendMode.Multiply } }
     val pageMatrix = remember { AndroidMatrix() }
+    val shiftedPageMatrix = remember { AndroidMatrix() }
     val pdfDestRect = remember { RectF() }
     val tileDestRect = remember { RectF() }
     val imageSrcRect = remember { android.graphics.Rect() }
     val imageDestRect = remember { RectF() }
+    val blockSelectionRect = remember { RectF() }
     val pdfBitmapPaint = remember {
         android.graphics.Paint(
             android.graphics.Paint.FILTER_BITMAP_FLAG or android.graphics.Paint.ANTI_ALIAS_FLAG,
@@ -146,6 +152,38 @@ fun MultiPageInkCanvas(
             isAntiAlias = true
         }
     }
+    val blockFillPaint = remember {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.argb(20, 43, 44, 47)
+            style = android.graphics.Paint.Style.FILL
+        }
+    }
+    val blockBorderPaint = remember {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.argb(230, 43, 44, 47)
+            style = android.graphics.Paint.Style.STROKE
+            strokeWidth = 3.0f
+            pathEffect = android.graphics.DashPathEffect(floatArrayOf(14f, 9f), 0f)
+        }
+    }
+    val marqueeFillPaint = remember {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.argb(28, 66, 133, 244)
+            style = android.graphics.Paint.Style.FILL
+        }
+    }
+    val marqueeBorderPaint = remember {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.argb(220, 66, 133, 244)
+            style = android.graphics.Paint.Style.STROKE
+            strokeWidth = 3.0f
+            pathEffect = android.graphics.DashPathEffect(floatArrayOf(12f, 8f), 0f)
+        }
+    }
+
+    // Read ONLY inside Canvas draw scope for 60/120fps zero-recomposition marquee & block drag!
+    val marqueeRectState = remember { mutableStateOf<Pair<Int, RectF>?>(null) }
+    val blockDragOffsetState = remember { mutableStateOf(Offset.Zero) }
 
     // Same-frame synchronous handoff buffer preventing 1-frame wet-to-dry flicker
     var pendingStrokes by remember { mutableStateOf<List<Pair<Int, Stroke>>>(emptyList()) }
@@ -283,6 +321,9 @@ fun MultiPageInkCanvas(
     val latestPages by rememberUpdatedState(pages)
     val latestSelectedImagePageIndex by rememberUpdatedState(selectedImagePageIndex)
     val latestSelectedImageId by rememberUpdatedState(selectedImageId)
+    val latestBlockSelection by rememberUpdatedState(blockSelection)
+    val latestIsEraserMode by rememberUpdatedState(isEraserMode)
+    val latestIsInkHidden by rememberUpdatedState(isInkHidden)
     val latestOnStrokesAdded by rememberUpdatedState(onStrokesAdded)
     val latestOnEraseStart by rememberUpdatedState(onEraseStart)
     val latestOnEraseMove by rememberUpdatedState(onEraseMove)
@@ -295,6 +336,9 @@ fun MultiPageInkCanvas(
     val latestOnClearImageSelection by rememberUpdatedState(onClearImageSelection)
     val latestOnTransformImageLive by rememberUpdatedState(onTransformImageLive)
     val latestOnCommitImageTransform by rememberUpdatedState(onCommitImageTransform)
+    val latestOnSelectBlockInRect by rememberUpdatedState(onSelectBlockInRect)
+    val latestOnClearBlockSelection by rememberUpdatedState(onClearBlockSelection)
+    val latestOnCommitBlockMove by rememberUpdatedState(onCommitBlockMove)
     val latestOnInteraction by rememberUpdatedState(onCanvasInteraction)
 
     Box(
@@ -324,8 +368,11 @@ fun MultiPageInkCanvas(
             val currentImageVersion = imageLoadVersion
             val tiles = highResTiles
 
-            // Reading viewportState.value ONLY inside Canvas draw scope skips Composition & Layout!
+            // Reading viewportState / blockDragOffsetState / marqueeRectState ONLY inside Canvas draw scope skips Composition & Layout!
             val vp = viewportState.value
+            val blockDrag = blockDragOffsetState.value
+            val liveMarquee = marqueeRectState.value
+            val activeBlock = blockSelection
             val nativeCanvas = drawContext.canvas.nativeCanvas
             val canvasBounds = drawContext.size.toRect()
 
@@ -434,6 +481,13 @@ fun MultiPageInkCanvas(
                     }
                 }
 
+                val isBlockOnThisPage = activeBlock != null && activeBlock.pageIndex == pageIndex
+                val hasBlockDrag = isBlockOnThisPage && (blockDrag.x != 0f || blockDrag.y != 0f)
+                if (hasBlockDrag) {
+                    shiftedPageMatrix.set(matrix)
+                    shiftedPageMatrix.preTranslate(blockDrag.x, blockDrag.y)
+                }
+
                 // Dry strokes + synchronous same-frame pending strokes
                 if (!isInkHidden) {
                     val extraPending = pendingStrokes
@@ -451,25 +505,31 @@ fun MultiPageInkCanvas(
                     if (strokesToRender.isNotEmpty()) {
                         nativeCanvas.withSave {
                             clipRect(leftScreenX, topScreenY, rightScreenX, bottomScreenY)
-                            strokesToRender.fastForEach { stroke ->
+                            for (strokeIdx in strokesToRender.indices) {
+                                val stroke = strokesToRender[strokeIdx]
+                                val useMatrix = if (hasBlockDrag && strokeIdx in activeBlock!!.strokeIndices) {
+                                    shiftedPageMatrix
+                                } else {
+                                    matrix
+                                }
                                 val isHighlighter =
                                     stroke.brush.family == StockBrushes.highlighter()
                                 if (isHighlighter) {
                                     drawContext.canvas.withSaveLayer(canvasBounds, multiplyPaint) {
-                                        nativeCanvas.withMatrix(matrix) {
+                                        nativeCanvas.withMatrix(useMatrix) {
                                             strokeRenderer.draw(
                                                 canvas = this,
                                                 stroke = stroke,
-                                                strokeToScreenTransform = matrix,
+                                                strokeToScreenTransform = useMatrix,
                                             )
                                         }
                                     }
                                 } else {
-                                    nativeCanvas.withMatrix(matrix) {
+                                    nativeCanvas.withMatrix(useMatrix) {
                                         strokeRenderer.draw(
                                             canvas = this,
                                             stroke = stroke,
-                                            strokeToScreenTransform = matrix,
+                                            strokeToScreenTransform = useMatrix,
                                         )
                                     }
                                 }
@@ -481,8 +541,13 @@ fun MultiPageInkCanvas(
                     if (page.texts.isNotEmpty()) {
                         nativeCanvas.withSave {
                             clipRect(leftScreenX, topScreenY, rightScreenX, bottomScreenY)
-                            withMatrix(matrix) {
-                                page.texts.fastForEach { textItem ->
+                            page.texts.fastForEach { textItem ->
+                                val useMatrix = if (hasBlockDrag && textItem.id in activeBlock!!.textIds) {
+                                    shiftedPageMatrix
+                                } else {
+                                    matrix
+                                }
+                                withMatrix(useMatrix) {
                                     PageTextRenderer.drawTextItem(
                                         canvas = this,
                                         item = textItem,
@@ -491,6 +556,39 @@ fun MultiPageInkCanvas(
                                     )
                                 }
                             }
+                        }
+                    }
+                }
+
+                // Draw active block selection frame ON TOP of strokes/texts
+                if (isBlockOnThisPage) {
+                    val sel = activeBlock!!
+                    val strokeScale = (1f / vp.zoom.coerceAtLeast(1f)).coerceIn(0.25f, 1.0f)
+                    blockBorderPaint.strokeWidth = 3.0f * strokeScale
+                    blockSelectionRect.set(
+                        sel.boundsLeft + blockDrag.x,
+                        sel.boundsTop + blockDrag.y,
+                        sel.boundsRight + blockDrag.x,
+                        sel.boundsBottom + blockDrag.y,
+                    )
+                    nativeCanvas.withSave {
+                        clipRect(leftScreenX, topScreenY, rightScreenX, bottomScreenY)
+                        withMatrix(matrix) {
+                            drawRoundRect(blockSelectionRect, 10f * strokeScale, 10f * strokeScale, blockFillPaint)
+                            drawRoundRect(blockSelectionRect, 10f * strokeScale, 10f * strokeScale, blockBorderPaint)
+                        }
+                    }
+                }
+
+                // Draw live marquee selection rectangle while dragging after long-press
+                if (liveMarquee != null && liveMarquee.first == pageIndex) {
+                    val strokeScale = (1f / vp.zoom.coerceAtLeast(1f)).coerceIn(0.25f, 1.0f)
+                    marqueeBorderPaint.strokeWidth = 3.0f * strokeScale
+                    nativeCanvas.withSave {
+                        clipRect(leftScreenX, topScreenY, rightScreenX, bottomScreenY)
+                        withMatrix(matrix) {
+                            drawRoundRect(liveMarquee.second, 8f * strokeScale, 8f * strokeScale, marqueeFillPaint)
+                            drawRoundRect(liveMarquee.second, 8f * strokeScale, 8f * strokeScale, marqueeBorderPaint)
                         }
                     }
                 }
@@ -680,6 +778,100 @@ fun MultiPageInkCanvas(
                         }
                     },
             )
+        } else if (blockSelection != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            var gestureStarted = false
+                            var canceledByMultiTouch = false
+                            var isDraggingBlock = false
+                            var tappedOutside = false
+                            var dragStartPageX = 0f
+                            var dragStartPageY = 0f
+
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Main)
+                                val pressed = event.changes.filter { it.pressed }
+
+                                if (pressed.isEmpty()) {
+                                    if (isDraggingBlock) {
+                                        val finalDelta = blockDragOffsetState.value
+                                        blockDragOffsetState.value = Offset.Zero
+                                        latestOnCommitBlockMove(finalDelta.x, finalDelta.y)
+                                    } else if (!canceledByMultiTouch && gestureStarted && tappedOutside) {
+                                        latestOnClearBlockSelection()
+                                    }
+                                    break
+                                }
+
+                                if (pressed.size >= 2) {
+                                    canceledByMultiTouch = true
+                                    if (isDraggingBlock) {
+                                        isDraggingBlock = false
+                                        val finalDelta = blockDragOffsetState.value
+                                        blockDragOffsetState.value = Offset.Zero
+                                        latestOnCommitBlockMove(finalDelta.x, finalDelta.y)
+                                    }
+                                    continue
+                                }
+
+                                val change = pressed.first()
+                                if (change.isConsumed || canceledByMultiTouch) continue
+
+                                val sel = latestBlockSelection
+                                if (sel == null) {
+                                    change.consume()
+                                    continue
+                                }
+
+                                val vp = viewportState.value
+                                val worldX = vp.screenToWorldX(change.position.x)
+                                val worldY = vp.screenToWorldY(change.position.y)
+                                val pageLocalY = worldY - PageMetrics.pageTopWorld(sel.pageIndex)
+
+                                if (!gestureStarted) {
+                                    gestureStarted = true
+                                    latestOnInteraction()
+                                    val pad = (24f / vp.zoom).coerceIn(10f, 32f)
+                                    val insideBox =
+                                        worldX >= sel.boundsLeft - pad &&
+                                            worldX <= sel.boundsRight + pad &&
+                                            pageLocalY >= sel.boundsTop - pad &&
+                                            pageLocalY <= sel.boundsBottom + pad
+
+                                    if (insideBox) {
+                                        isDraggingBlock = true
+                                        dragStartPageX = worldX
+                                        dragStartPageY = pageLocalY
+                                        blockDragOffsetState.value = Offset.Zero
+                                    } else {
+                                        tappedOutside = true
+                                    }
+                                    change.consume()
+                                } else if (isDraggingBlock) {
+                                    val rawDx = worldX - dragStartPageX
+                                    val rawDy = pageLocalY - dragStartPageY
+                                    val clampedDx = rawDx.coerceIn(
+                                        -sel.boundsLeft + 4f,
+                                        (PageMetrics.PAGE_WIDTH - sel.boundsRight - 4f)
+                                            .coerceAtLeast(-sel.boundsLeft + 4f),
+                                    )
+                                    val clampedDy = rawDy.coerceIn(
+                                        -sel.boundsTop + 4f,
+                                        (PageMetrics.PAGE_HEIGHT - sel.boundsBottom - 4f)
+                                            .coerceAtLeast(-sel.boundsTop + 4f),
+                                    )
+                                    blockDragOffsetState.value = Offset(clampedDx, clampedDy)
+                                    change.consume()
+                                } else {
+                                    change.consume()
+                                }
+                            }
+                        }
+                    },
+            )
         } else if (isEraserMode) {
             Box(
                 modifier = Modifier
@@ -857,7 +1049,12 @@ fun MultiPageInkCanvas(
                 textureBitmapStore = textureStore,
                 onStrokesFinished = { finishedWorldStrokes ->
                     val now = SystemClock.uptimeMillis()
-                    if (now <= suppressInkUntilMs || latestSelectedImageId != null) {
+                    if (
+                        now <= suppressInkUntilMs ||
+                        latestSelectedImageId != null ||
+                        latestBlockSelection != null ||
+                        marqueeRectState.value != null
+                    ) {
                         return@InProgressStrokes
                     }
                     val nearMultiTouch = (now - lastMultiTouchTimeMs) < 220L
@@ -876,7 +1073,7 @@ fun MultiPageInkCanvas(
         }
 
         // Layer 3: Calm, Google-Drive-grade 2-finger Pinch-to-Zoom & Pan + Controlled Fling
-        // + 1-finger Long-Press on any image to immediately grab & drag without leaving ink.
+        // + 1-finger Long-Press on an image (grab & drag) OR on strokes/texts (marquee block selection).
         // Placed AFTER InProgressStrokes so it observes Initial pass first and shares 1-finger ink down.
         Box(
             modifier = Modifier
@@ -891,10 +1088,11 @@ fun MultiPageInkCanvas(
                         var hadActiveZoom = false
                         var pendingFlingVelocity = Offset.Zero
 
-                        // Long-press-to-grab-image state
+                        // Long-press state (image drag OR marquee block selection)
                         var longPressJob: Job? = null
                         var longPressDownPos: Offset? = null
                         var isLongPressImageActive = false
+                        var isMarqueeSelecting = false
                         var longPressPageIdx = -1
                         var longPressImageId: String? = null
                         var longPressGrabOffsetX = 0f
@@ -902,6 +1100,8 @@ fun MultiPageInkCanvas(
                         var longPressImgWidth = 0f
                         var longPressImgHeight = 0f
                         var movedDuringLongPress = false
+                        var marqueeStartPageX = 0f
+                        var marqueeStartPageY = 0f
 
                         velocityTracker.resetTracking()
 
@@ -913,10 +1113,26 @@ fun MultiPageInkCanvas(
                                 longPressJob?.cancel()
                                 longPressJob = null
                                 if (isLongPressImageActive) {
+                                    suppressInkUntilMs = SystemClock.uptimeMillis() + 500L
                                     if (movedDuringLongPress) {
                                         latestOnCommitImageTransform()
                                     }
                                     isLongPressImageActive = false
+                                } else if (isMarqueeSelecting) {
+                                    suppressInkUntilMs = SystemClock.uptimeMillis() + 500L
+                                    val finalMarquee = marqueeRectState.value
+                                    marqueeRectState.value = null
+                                    isMarqueeSelecting = false
+                                    if (finalMarquee != null) {
+                                        val r = finalMarquee.second
+                                        latestOnSelectBlockInRect(
+                                            finalMarquee.first,
+                                            r.left,
+                                            r.top,
+                                            r.right,
+                                            r.bottom,
+                                        )
+                                    }
                                 } else if (inTwoFingerGesture) {
                                     lastMultiTouchTimeMs = SystemClock.uptimeMillis()
                                     val speed = hypot(pendingFlingVelocity.x, pendingFlingVelocity.y)
@@ -992,20 +1208,24 @@ fun MultiPageInkCanvas(
                                 val change = pressed.first()
                                 if (!change.previousPressed) {
                                     latestOnInteraction()
-                                    if (latestSelectedImageId == null) {
+                                    if (latestSelectedImageId == null && latestBlockSelection == null) {
                                         val vp = viewportState.value
                                         val worldX = vp.screenToWorldX(change.position.x)
                                         val worldY = vp.screenToWorldY(change.position.y)
                                         val pIdx = PageMetrics.pageIndexForWorldY(worldY, latestPages.size)
                                         val page = latestPages.getOrNull(pIdx)
-                                        if (page != null && page.images.isNotEmpty()) {
+                                        if (page != null) {
                                             val pageLocalY = worldY - PageMetrics.pageTopWorld(pIdx)
-                                            val hitImg = PageImageManager.hitTest(
-                                                items = page.images,
-                                                pageX = worldX,
-                                                pageY = pageLocalY,
-                                                touchPadding = (12f / vp.zoom).coerceIn(6f, 18f),
-                                            )
+                                            val hitImg = if (page.images.isNotEmpty()) {
+                                                PageImageManager.hitTest(
+                                                    items = page.images,
+                                                    pageX = worldX,
+                                                    pageY = pageLocalY,
+                                                    touchPadding = (12f / vp.zoom).coerceIn(6f, 18f),
+                                                )
+                                            } else {
+                                                null
+                                            }
                                             if (hitImg != null) {
                                                 longPressDownPos = change.position
                                                 longPressPageIdx = pIdx
@@ -1022,6 +1242,33 @@ fun MultiPageInkCanvas(
                                                     isLongPressImageActive = true
                                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                                     latestOnSelectImage(pIdx, hitImg.id)
+                                                }
+                                            } else if (
+                                                !latestIsEraserMode &&
+                                                !latestIsInkHidden &&
+                                                (page.strokes.isNotEmpty() || page.texts.isNotEmpty()) &&
+                                                worldX in 0f..PageMetrics.PAGE_WIDTH &&
+                                                pageLocalY in 0f..PageMetrics.PAGE_HEIGHT
+                                            ) {
+                                                longPressDownPos = change.position
+                                                longPressPageIdx = pIdx
+                                                marqueeStartPageX = worldX
+                                                marqueeStartPageY = pageLocalY
+                                                longPressJob?.cancel()
+                                                longPressJob = coroutineScope.launch {
+                                                    delay(380L)
+                                                    suppressInkUntilMs = SystemClock.uptimeMillis() + 650L
+                                                    isMarqueeSelecting = true
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    marqueeRectState.value = Pair(
+                                                        pIdx,
+                                                        RectF(
+                                                            (marqueeStartPageX - 4f).coerceIn(0f, PageMetrics.PAGE_WIDTH),
+                                                            (marqueeStartPageY - 4f).coerceIn(0f, PageMetrics.PAGE_HEIGHT),
+                                                            (marqueeStartPageX + 4f).coerceIn(0f, PageMetrics.PAGE_WIDTH),
+                                                            (marqueeStartPageY + 4f).coerceIn(0f, PageMetrics.PAGE_HEIGHT),
+                                                        ),
+                                                    )
                                                 }
                                             }
                                         }
@@ -1044,13 +1291,33 @@ fun MultiPageInkCanvas(
                                             longPressImgHeight,
                                         )
                                     }
+                                } else if (isMarqueeSelecting) {
+                                    change.consume()
+                                    if (longPressPageIdx >= 0) {
+                                        val vp = viewportState.value
+                                        val currX = vp.screenToWorldX(change.position.x)
+                                            .coerceIn(0f, PageMetrics.PAGE_WIDTH)
+                                        val currY = (
+                                            vp.screenToWorldY(change.position.y) -
+                                                PageMetrics.pageTopWorld(longPressPageIdx)
+                                            ).coerceIn(0f, PageMetrics.PAGE_HEIGHT)
+                                        marqueeRectState.value = Pair(
+                                            longPressPageIdx,
+                                            RectF(
+                                                minOf(marqueeStartPageX, currX),
+                                                minOf(marqueeStartPageY, currY),
+                                                maxOf(marqueeStartPageX, currX),
+                                                maxOf(marqueeStartPageY, currY),
+                                            ),
+                                        )
+                                    }
                                 } else if (longPressJob != null && longPressDownPos != null) {
                                     val dist = hypot(
                                         change.position.x - longPressDownPos!!.x,
                                         change.position.y - longPressDownPos!!.y,
                                     )
                                     if (dist > 14f) {
-                                        // User is drawing/swiping over the image — cancel long press immediately
+                                        // User is drawing/swiping normally — cancel long press immediately
                                         longPressJob?.cancel()
                                         longPressJob = null
                                     }
@@ -1062,10 +1329,16 @@ fun MultiPageInkCanvas(
                                 longPressJob?.cancel()
                                 longPressJob = null
                                 if (isLongPressImageActive) {
+                                    suppressInkUntilMs = SystemClock.uptimeMillis() + 500L
                                     if (movedDuringLongPress) {
                                         latestOnCommitImageTransform()
                                     }
                                     isLongPressImageActive = false
+                                }
+                                if (isMarqueeSelecting) {
+                                    suppressInkUntilMs = SystemClock.uptimeMillis() + 500L
+                                    marqueeRectState.value = null
+                                    isMarqueeSelecting = false
                                 }
                                 if (!inTwoFingerGesture) {
                                     flingJob?.cancel()
