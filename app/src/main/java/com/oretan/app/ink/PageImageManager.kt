@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
@@ -34,7 +35,9 @@ data class ImportedImageInfo(
 
 /**
  * Lightweight image importer & renderer for question screenshots on blank/PDF pages:
- * - EXIF-normalized and safely capped to 1280px longest side (crisp on phones, low RAM).
+ * - Stages the chosen Uri once into a temporary file (immune to one-shot gallery providers).
+ * - Uses native ImageDecoder on Android 9+ (EXIF-aware, supports HEIC/WebP/PNG/JPG) with
+ *   BitmapFactory fallback on Android 8, safely capped to 1280px longest side.
  * - Saves opaque screenshots as compact WebP (6–10x smaller than PNG) and preserves PNG for alpha.
  * - Uses zero-allocation reusable RectF in draw calls for smooth 60/120fps scrolling.
  */
@@ -70,36 +73,102 @@ object PageImageManager {
         context: Context,
         sourceUri: Uri,
     ): ImportedImageInfo = withContext(Dispatchers.IO) {
-        // 1. Read image bounds without loading full bitmap into RAM
-        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        context.contentResolver.openInputStream(sourceUri)?.use { input ->
-            BitmapFactory.decodeStream(input, null, boundsOpts)
-        } ?: throw IllegalArgumentException("Gambar tidak dapat dibuka")
+        val tempFile = File(context.cacheDir, "tmp_img_${UUID.randomUUID()}")
+        try {
+            // 1. Copy stream once into local temp file so single-use gallery/cloud providers always succeed
+            val inputStream = context.contentResolver.openInputStream(sourceUri)
+                ?: context.contentResolver.openAssetFileDescriptor(sourceUri, "r")?.createInputStream()
+                ?: throw IllegalArgumentException("Gambar tidak dapat dibuka")
 
-        val rawW = boundsOpts.outWidth
-        val rawH = boundsOpts.outHeight
-        if (rawW <= 0 || rawH <= 0) {
-            throw IllegalArgumentException("Format gambar tidak didukung")
+            inputStream.use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    input.copyTo(output)
+                }
+            }
+            if (!tempFile.exists() || tempFile.length() == 0L) {
+                throw IllegalArgumentException("File gambar kosong atau tidak terbaca")
+            }
+
+            // 2. Decode safely with EXIF orientation & max 1280px cap
+            val finalBitmap = decodeScaledBitmapFromFile(tempFile)
+                ?: throw IllegalArgumentException("Format gambar tidak didukung")
+
+            val imageDir = File(context.filesDir, "images").apply { mkdirs() }
+            val hasTransparency = hasMeaningfulTransparency(finalBitmap)
+            val ext = if (hasTransparency) "png" else "webp"
+            val destFile = File(imageDir, "img_${UUID.randomUUID()}.$ext")
+            try {
+                FileOutputStream(destFile).use { out ->
+                    if (hasTransparency) {
+                        finalBitmap.compress(Bitmap.CompressFormat.PNG, 90, out)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        val webpFormat = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            Bitmap.CompressFormat.WEBP_LOSSY
+                        } else {
+                            Bitmap.CompressFormat.WEBP
+                        }
+                        finalBitmap.compress(webpFormat, 86, out)
+                    }
+                }
+                ImportedImageInfo(
+                    filePath = destFile.absolutePath,
+                    pixelWidth = finalBitmap.width,
+                    pixelHeight = finalBitmap.height,
+                )
+            } catch (e: Exception) {
+                destFile.delete()
+                throw IllegalArgumentException("Gagal menyimpan gambar", e)
+            } finally {
+                finalBitmap.recycle()
+            }
+        } finally {
+            tempFile.delete()
+        }
+    }
+
+    private fun decodeScaledBitmapFromFile(file: File): Bitmap? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val decoded = runCatching {
+                val source = ImageDecoder.createSource(file)
+                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val w = info.size.width
+                    val h = info.size.height
+                    val longest = max(w, h)
+                    if (longest > MAX_IMAGE_DIM && w > 0 && h > 0) {
+                        val scale = MAX_IMAGE_DIM.toFloat() / longest
+                        decoder.setTargetSize(
+                            (w * scale).roundToInt().coerceAtLeast(1),
+                            (h * scale).roundToInt().coerceAtLeast(1),
+                        )
+                    }
+                }
+            }.getOrNull()
+            if (decoded != null) return decoded
         }
 
-        // 2. Read EXIF orientation (handles portrait camera photos cleanly)
+        // Fallback for Android 8.x (API 26-27) or if ImageDecoder declines a file
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, boundsOpts)
+        val rawW = boundsOpts.outWidth
+        val rawH = boundsOpts.outHeight
+        if (rawW <= 0 || rawH <= 0) return null
+
         val rotationDegrees = runCatching {
-            context.contentResolver.openInputStream(sourceUri)?.use { input ->
-                when (
-                    ExifInterface(input).getAttributeInt(
-                        ExifInterface.TAG_ORIENTATION,
-                        ExifInterface.ORIENTATION_NORMAL,
-                    )
-                ) {
-                    ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-                    ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-                    ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-                    else -> 0f
-                }
-            } ?: 0f
+            when (
+                ExifInterface(file.absolutePath).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            ) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                else -> 0f
+            }
         }.getOrDefault(0f)
 
-        // 3. Compute safe inSampleSize so decoding never spikes RAM on 12MP+ photos
         var sampleSize = 1
         while (max(rawW / sampleSize, rawH / sampleSize) > MAX_IMAGE_DIM * 2) {
             sampleSize *= 2
@@ -109,11 +178,8 @@ object PageImageManager {
             inSampleSize = sampleSize
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        val decoded = context.contentResolver.openInputStream(sourceUri)?.use { input ->
-            BitmapFactory.decodeStream(input, null, decodeOpts)
-        } ?: throw IllegalArgumentException("Gagal membaca gambar")
+        val decoded = BitmapFactory.decodeFile(file.absolutePath, decodeOpts) ?: return null
 
-        // 4. Apply EXIF rotation and cap longest side at MAX_IMAGE_DIM
         val oriented = if (rotationDegrees != 0f) {
             val mat = Matrix().apply { postRotate(rotationDegrees) }
             Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, mat, true).also {
@@ -124,7 +190,7 @@ object PageImageManager {
         }
 
         val longest = max(oriented.width, oriented.height)
-        val finalBitmap = if (longest > MAX_IMAGE_DIM) {
+        return if (longest > MAX_IMAGE_DIM) {
             val scale = MAX_IMAGE_DIM.toFloat() / longest
             val dstW = (oriented.width * scale).roundToInt().coerceAtLeast(1)
             val dstH = (oriented.height * scale).roundToInt().coerceAtLeast(1)
@@ -134,36 +200,27 @@ object PageImageManager {
         } else {
             oriented
         }
+    }
 
-        val imageDir = File(context.filesDir, "images").apply { mkdirs() }
-        val keepAlpha = finalBitmap.hasAlpha()
-        val ext = if (keepAlpha) "png" else "webp"
-        val destFile = File(imageDir, "img_${UUID.randomUUID()}.$ext")
-        try {
-            FileOutputStream(destFile).use { out ->
-                if (keepAlpha) {
-                    finalBitmap.compress(Bitmap.CompressFormat.PNG, 90, out)
-                } else {
-                    @Suppress("DEPRECATION")
-                    val webpFormat = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        Bitmap.CompressFormat.WEBP_LOSSY
-                    } else {
-                        Bitmap.CompressFormat.WEBP
-                    }
-                    finalBitmap.compress(webpFormat, 86, out)
-                }
+    /**
+     * Quickly samples a sparse grid (<= 64 pixels) to distinguish truly transparent images
+     * from opaque PNG screenshots so screenshots always benefit from compact WebP + RGB_565 RAM savings.
+     */
+    private fun hasMeaningfulTransparency(bitmap: Bitmap): Boolean {
+        if (!bitmap.hasAlpha() || bitmap.width <= 0 || bitmap.height <= 0) return false
+        val stepX = (bitmap.width / 8).coerceAtLeast(1)
+        val stepY = (bitmap.height / 8).coerceAtLeast(1)
+        var y = 0
+        while (y < bitmap.height) {
+            var x = 0
+            while (x < bitmap.width) {
+                if (Color.alpha(bitmap.getPixel(x, y)) < 250) return true
+                x += stepX
             }
-            ImportedImageInfo(
-                filePath = destFile.absolutePath,
-                pixelWidth = finalBitmap.width,
-                pixelHeight = finalBitmap.height,
-            )
-        } catch (e: Exception) {
-            destFile.delete()
-            throw IllegalArgumentException("Gagal menyimpan gambar", e)
-        } finally {
-            finalBitmap.recycle()
+            y += stepY
         }
+        // Also check bottom-right corner
+        return Color.alpha(bitmap.getPixel(bitmap.width - 1, bitmap.height - 1)) < 250
     }
 
     fun duplicateImageFile(context: Context, sourcePath: String): String? {
