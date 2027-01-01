@@ -12,10 +12,10 @@ android {
 
     defaultConfig {
         applicationId = "com.oretan.app"
-        minSdk = 26
+        minSdk = 23
         targetSdk = 35
-        versionCode = 13
-        versionName = "1.3.2"
+        versionCode = 14
+        versionName = "1.3.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -29,6 +29,8 @@ android {
                 keyAlias = System.getenv("ORETAN_KEY_ALIAS")
                 keyPassword = System.getenv("ORETAN_KEY_PASSWORD")
             }
+            enableV1Signing = true
+            enableV2Signing = true
         }
     }
 
