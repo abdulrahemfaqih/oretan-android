@@ -31,6 +31,10 @@ data class NoteImageItem(
     val y: Float,
     val width: Float,
     val height: Float,
+    val cropLeft: Float = 0f,
+    val cropTop: Float = 0f,
+    val cropRight: Float = 1f,
+    val cropBottom: Float = 1f,
 )
 
 data class NotePage(

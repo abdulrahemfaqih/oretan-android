@@ -33,11 +33,13 @@ import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.drawscope.Stroke as ComposeStroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.withSaveLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.util.fastForEach
 import androidx.core.graphics.withMatrix
 import androidx.core.graphics.withSave
@@ -130,6 +132,7 @@ fun MultiPageInkCanvas(
     val pageMatrix = remember { AndroidMatrix() }
     val pdfDestRect = remember { RectF() }
     val tileDestRect = remember { RectF() }
+    val imageSrcRect = remember { android.graphics.Rect() }
     val imageDestRect = remember { RectF() }
     val pdfBitmapPaint = remember {
         android.graphics.Paint(
@@ -160,8 +163,10 @@ fun MultiPageInkCanvas(
         }
     }
 
-    // Track multi-touch / fling state to freeze InProgressStrokes churn during navigation
+    // Track multi-touch / fling / long-press state to freeze InProgressStrokes cleanly
+    val haptic = LocalHapticFeedback.current
     var lastMultiTouchTimeMs by remember { mutableLongStateOf(0L) }
+    var suppressInkUntilMs by remember { mutableLongStateOf(0L) }
     var isNavigating by remember { mutableStateOf(false) }
     var flingJob by remember { mutableStateOf<Job?>(null) }
 
@@ -421,6 +426,7 @@ fun MultiPageInkCanvas(
                                     canvas = this,
                                     item = imgItem,
                                     bitmap = bmp,
+                                    srcRect = imageSrcRect,
                                     dstRect = imageDestRect,
                                 )
                             }
@@ -851,6 +857,9 @@ fun MultiPageInkCanvas(
                 textureBitmapStore = textureStore,
                 onStrokesFinished = { finishedWorldStrokes ->
                     val now = SystemClock.uptimeMillis()
+                    if (now <= suppressInkUntilMs || latestSelectedImageId != null) {
+                        return@InProgressStrokes
+                    }
                     val nearMultiTouch = (now - lastMultiTouchTimeMs) < 220L
                     val validStrokes = finishedWorldStrokes.filter { stroke ->
                         !(nearMultiTouch && stroke.inputs.size <= 5)
@@ -867,6 +876,7 @@ fun MultiPageInkCanvas(
         }
 
         // Layer 3: Calm, Google-Drive-grade 2-finger Pinch-to-Zoom & Pan + Controlled Fling
+        // + 1-finger Long-Press on any image to immediately grab & drag without leaving ink.
         // Placed AFTER InProgressStrokes so it observes Initial pass first and shares 1-finger ink down.
         Box(
             modifier = Modifier
@@ -880,6 +890,19 @@ fun MultiPageInkCanvas(
                         var isZoomUnlocked = false
                         var hadActiveZoom = false
                         var pendingFlingVelocity = Offset.Zero
+
+                        // Long-press-to-grab-image state
+                        var longPressJob: Job? = null
+                        var longPressDownPos: Offset? = null
+                        var isLongPressImageActive = false
+                        var longPressPageIdx = -1
+                        var longPressImageId: String? = null
+                        var longPressGrabOffsetX = 0f
+                        var longPressGrabOffsetY = 0f
+                        var longPressImgWidth = 0f
+                        var longPressImgHeight = 0f
+                        var movedDuringLongPress = false
+
                         velocityTracker.resetTracking()
 
                         while (true) {
@@ -887,7 +910,14 @@ fun MultiPageInkCanvas(
                             val pressed = event.changes.filter { it.pressed }
 
                             if (pressed.isEmpty()) {
-                                if (inTwoFingerGesture) {
+                                longPressJob?.cancel()
+                                longPressJob = null
+                                if (isLongPressImageActive) {
+                                    if (movedDuringLongPress) {
+                                        latestOnCommitImageTransform()
+                                    }
+                                    isLongPressImageActive = false
+                                } else if (inTwoFingerGesture) {
                                     lastMultiTouchTimeMs = SystemClock.uptimeMillis()
                                     val speed = hypot(pendingFlingVelocity.x, pendingFlingVelocity.y)
                                     if (!hadActiveZoom && speed > 280f) {
@@ -959,13 +989,84 @@ fun MultiPageInkCanvas(
                             }
 
                             if (pressed.size == 1 && !inTwoFingerGesture) {
-                                if (!pressed.first().previousPressed) {
+                                val change = pressed.first()
+                                if (!change.previousPressed) {
                                     latestOnInteraction()
+                                    if (latestSelectedImageId == null) {
+                                        val vp = viewportState.value
+                                        val worldX = vp.screenToWorldX(change.position.x)
+                                        val worldY = vp.screenToWorldY(change.position.y)
+                                        val pIdx = PageMetrics.pageIndexForWorldY(worldY, latestPages.size)
+                                        val page = latestPages.getOrNull(pIdx)
+                                        if (page != null && page.images.isNotEmpty()) {
+                                            val pageLocalY = worldY - PageMetrics.pageTopWorld(pIdx)
+                                            val hitImg = PageImageManager.hitTest(
+                                                items = page.images,
+                                                pageX = worldX,
+                                                pageY = pageLocalY,
+                                                touchPadding = (12f / vp.zoom).coerceIn(6f, 18f),
+                                            )
+                                            if (hitImg != null) {
+                                                longPressDownPos = change.position
+                                                longPressPageIdx = pIdx
+                                                longPressImageId = hitImg.id
+                                                longPressGrabOffsetX = worldX - hitImg.x
+                                                longPressGrabOffsetY = pageLocalY - hitImg.y
+                                                longPressImgWidth = hitImg.width
+                                                longPressImgHeight = hitImg.height
+                                                movedDuringLongPress = false
+                                                longPressJob?.cancel()
+                                                longPressJob = coroutineScope.launch {
+                                                    delay(380L)
+                                                    suppressInkUntilMs = SystemClock.uptimeMillis() + 650L
+                                                    isLongPressImageActive = true
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    latestOnSelectImage(pIdx, hitImg.id)
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if (isLongPressImageActive) {
+                                    change.consume()
+                                    val imgId = longPressImageId
+                                    if (longPressPageIdx >= 0 && imgId != null) {
+                                        val vp = viewportState.value
+                                        val worldX = vp.screenToWorldX(change.position.x)
+                                        val worldY = vp.screenToWorldY(change.position.y)
+                                        val pageLocalY = worldY - PageMetrics.pageTopWorld(longPressPageIdx)
+                                        movedDuringLongPress = true
+                                        latestOnTransformImageLive(
+                                            longPressPageIdx,
+                                            imgId,
+                                            worldX - longPressGrabOffsetX,
+                                            pageLocalY - longPressGrabOffsetY,
+                                            longPressImgWidth,
+                                            longPressImgHeight,
+                                        )
+                                    }
+                                } else if (longPressJob != null && longPressDownPos != null) {
+                                    val dist = hypot(
+                                        change.position.x - longPressDownPos!!.x,
+                                        change.position.y - longPressDownPos!!.y,
+                                    )
+                                    if (dist > 14f) {
+                                        // User is drawing/swiping over the image — cancel long press immediately
+                                        longPressJob?.cancel()
+                                        longPressJob = null
+                                    }
                                 }
                                 continue
                             }
 
                             if (pressed.size >= 2) {
+                                longPressJob?.cancel()
+                                longPressJob = null
+                                if (isLongPressImageActive) {
+                                    if (movedDuringLongPress) {
+                                        latestOnCommitImageTransform()
+                                    }
+                                    isLongPressImageActive = false
+                                }
                                 if (!inTwoFingerGesture) {
                                     flingJob?.cancel()
                                     flingJob = null

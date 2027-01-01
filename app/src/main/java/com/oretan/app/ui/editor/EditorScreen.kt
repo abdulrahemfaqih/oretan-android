@@ -41,6 +41,7 @@ import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.BorderColor
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Crop
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Draw
@@ -148,6 +149,7 @@ fun EditorScreen(
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showPaperStyleDialog by remember { mutableStateOf(false) }
+    var showCropDialog by remember { mutableStateOf(false) }
     var textDialogRequest by remember { mutableStateOf<TextDialogRequest?>(null) }
 
     val handleExit = {
@@ -382,16 +384,28 @@ fun EditorScreen(
                         shadowElevation = 8.dp,
                     ) {
                         Row(
-                            modifier = Modifier.padding(start = 14.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                            modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Text(
-                                text = "Atur gambar",
-                                color = OretanColors.TextSecondary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
+                            TextButton(
+                                onClick = { showCropDialog = true },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Crop,
+                                    contentDescription = "Potong gambar",
+                                    tint = OretanColors.TextPrimary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Crop",
+                                    color = OretanColors.TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
                             TextButton(
                                 onClick = { viewModel.deleteSelectedImage() },
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
@@ -693,6 +707,35 @@ fun EditorScreen(
                 viewModel.setPagePaperStyle(currentPageIndex, style, applyToAll = applyAll)
             },
         )
+    }
+
+    if (showCropDialog) {
+        val selPageIdx = uiState.selectedImagePageIndex
+        val selImgId = uiState.selectedImageId
+        val selectedImg = if (selPageIdx != null && selImgId != null) {
+            uiState.pages.getOrNull(selPageIdx)?.images?.firstOrNull { it.id == selImgId }
+        } else {
+            null
+        }
+        if (selectedImg != null) {
+            ImageCropDialog(
+                imageItem = selectedImg,
+                onDismiss = { showCropDialog = false },
+                onApplyCrop = { cl, ct, cr, cb, pw, ph ->
+                    showCropDialog = false
+                    viewModel.cropSelectedImage(
+                        cropLeft = cl,
+                        cropTop = ct,
+                        cropRight = cr,
+                        cropBottom = cb,
+                        imagePixelWidth = pw,
+                        imagePixelHeight = ph,
+                    )
+                },
+            )
+        } else {
+            showCropDialog = false
+        }
     }
 }
 

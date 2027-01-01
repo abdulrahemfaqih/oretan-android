@@ -152,6 +152,10 @@ class InkCoordinateTransformTest {
             y = 140f,
             width = 460f,
             height = 310f,
+            cropLeft = 0.08f,
+            cropTop = 0.15f,
+            cropRight = 0.92f,
+            cropBottom = 0.78f,
         )
         val pages = listOf(
             com.oretan.app.data.NotePage(

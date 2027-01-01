@@ -549,7 +549,7 @@ class EditorViewModel(
                         )
                     }
                     _events.tryEmit(
-                        EditorEvent.ShowMessage("Gambar disisipkan — geser atau tarik sudut kanan bawah untuk atur ukuran"),
+                        EditorEvent.ShowMessage("Tahan lama gambar kapan saja untuk geser, ubah ukuran, atau crop"),
                     )
                 }
             }.onFailure { err ->
@@ -639,6 +639,82 @@ class EditorViewModel(
                 selectedImagePageIndex = null,
                 selectedImageId = null,
             )
+        }
+        pushHistory(newPages)
+    }
+
+    fun selectFirstImageOnPage(pageIndex: Int) {
+        val page = _uiState.value.pages.getOrNull(pageIndex) ?: return
+        val target = page.images.lastOrNull() ?: return
+        _uiState.update {
+            it.copy(
+                selectedImagePageIndex = pageIndex,
+                selectedImageId = target.id,
+            )
+        }
+    }
+
+    fun cropSelectedImage(
+        cropLeft: Float,
+        cropTop: Float,
+        cropRight: Float,
+        cropBottom: Float,
+        imagePixelWidth: Int,
+        imagePixelHeight: Int,
+    ) {
+        val pageIdx = _uiState.value.selectedImagePageIndex ?: return
+        val itemId = _uiState.value.selectedImageId ?: return
+        val currentPages = _uiState.value.pages
+        if (pageIdx !in currentPages.indices) return
+        val targetImg = currentPages[pageIdx].images.firstOrNull { it.id == itemId } ?: return
+
+        val cl = cropLeft.coerceIn(0f, 0.92f)
+        val ct = cropTop.coerceIn(0f, 0.92f)
+        val cr = cropRight.coerceIn((cl + 0.06f).coerceAtMost(1f), 1f)
+        val cb = cropBottom.coerceIn((ct + 0.06f).coerceAtMost(1f), 1f)
+
+        val rawW = imagePixelWidth.coerceAtLeast(1).toFloat()
+        val rawH = imagePixelHeight.coerceAtLeast(1).toFloat()
+        val oldCropW = (targetImg.cropRight - targetImg.cropLeft).coerceAtLeast(0.05f)
+        val newCropPixelW = ((cr - cl) * rawW).coerceAtLeast(1f)
+        val newCropPixelH = ((cb - ct) * rawH).coerceAtLeast(1f)
+        val newAspect = (newCropPixelH / newCropPixelW).coerceIn(0.10f, 6.0f)
+
+        // Preserve comfortable visual text scale after cropping margins away
+        val oldPixelsPerCanonical = ((oldCropW * rawW) / targetImg.width.coerceAtLeast(1f)).coerceAtLeast(0.1f)
+        var newW = (newCropPixelW / oldPixelsPerCanonical)
+            .coerceIn(minOf(targetImg.width, 220f).coerceAtLeast(120f), PageMetrics.PAGE_WIDTH - 48f)
+        var newH = newW * newAspect
+        if (newH > 820f) {
+            newH = 820f
+            newW = (newH / newAspect).coerceIn(100f, PageMetrics.PAGE_WIDTH - 48f)
+        }
+        val safeX = targetImg.x.coerceIn(8f, (PageMetrics.PAGE_WIDTH - newW - 8f).coerceAtLeast(8f))
+        val safeY = targetImg.y.coerceIn(8f, (PageMetrics.PAGE_HEIGHT - newH - 8f).coerceAtLeast(8f))
+
+        val newPages = currentPages.mapIndexed { idx, page ->
+            if (idx == pageIdx) {
+                page.copy(
+                    images = page.images.map { img ->
+                        if (img.id == itemId) {
+                            img.copy(
+                                x = safeX,
+                                y = safeY,
+                                width = newW,
+                                height = newH,
+                                cropLeft = cl,
+                                cropTop = ct,
+                                cropRight = cr,
+                                cropBottom = cb,
+                            )
+                        } else {
+                            img
+                        }
+                    },
+                )
+            } else {
+                page
+            }
         }
         pushHistory(newPages)
     }

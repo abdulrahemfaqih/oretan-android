@@ -9,6 +9,7 @@ import android.graphics.DashPathEffect
 import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import android.media.ExifInterface
 import android.net.Uri
@@ -235,15 +236,27 @@ object PageImageManager {
         }.getOrNull()
     }
 
+    private fun fillCropSrcRect(bitmap: Bitmap, item: NoteImageItem, outRect: Rect) {
+        val bw = bitmap.width.coerceAtLeast(1)
+        val bh = bitmap.height.coerceAtLeast(1)
+        val l = (item.cropLeft.coerceIn(0f, 0.94f) * bw).roundToInt().coerceIn(0, bw - 1)
+        val t = (item.cropTop.coerceIn(0f, 0.94f) * bh).roundToInt().coerceIn(0, bh - 1)
+        val r = (item.cropRight.coerceIn(0.06f, 1f) * bw).roundToInt().coerceIn(l + 1, bw)
+        val b = (item.cropBottom.coerceIn(0.06f, 1f) * bh).roundToInt().coerceIn(t + 1, bh)
+        outRect.set(l, t, r, b)
+    }
+
     fun drawImageItem(
         canvas: Canvas,
         item: NoteImageItem,
         bitmap: Bitmap?,
+        srcRect: Rect,
         dstRect: RectF,
     ) {
         dstRect.set(item.x, item.y, item.x + item.width, item.y + item.height)
         if (bitmap != null && !bitmap.isRecycled) {
-            canvas.drawBitmap(bitmap, null, dstRect, bitmapPaint)
+            fillCropSrcRect(bitmap, item, srcRect)
+            canvas.drawBitmap(bitmap, srcRect, dstRect, bitmapPaint)
         } else {
             canvas.drawRoundRect(dstRect, 8f, 8f, placeholderPaint)
         }
@@ -285,8 +298,10 @@ object PageImageManager {
         }
         val bmp = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return
         try {
+            val src = Rect()
+            fillCropSrcRect(bmp, item, src)
             val dst = RectF(item.x, item.y, item.x + item.width, item.y + item.height)
-            canvas.drawBitmap(bmp, null, dst, bitmapPaint)
+            canvas.drawBitmap(bmp, src, dst, bitmapPaint)
         } finally {
             bmp.recycle()
         }
