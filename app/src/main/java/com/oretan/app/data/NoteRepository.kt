@@ -2,7 +2,9 @@ package com.oretan.app.data
 
 import android.content.Context
 import android.net.Uri
+import com.oretan.app.ink.ImportedImageInfo
 import com.oretan.app.ink.InkExporter
+import com.oretan.app.ink.PageImageManager
 import com.oretan.app.ink.PdfPageManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -98,6 +100,9 @@ class NoteRepository(
         }
     }
 
+    suspend fun importImage(sourceUri: Uri): ImportedImageInfo =
+        PageImageManager.importImageToInternalStorage(context, sourceUri)
+
     suspend fun loadNote(id: Long): NoteDocument? = withContext(Dispatchers.IO) {
         val entity = dao.getById(id) ?: return@withContext null
         val pages = StrokeSerializer.deserializePages(entity.pagesJson)
@@ -140,18 +145,25 @@ class NoteRepository(
         val now = System.currentTimeMillis()
         val copyTitle = "${document.title.trim().ifBlank { "Kertas Kosong" }} (Salinan)"
 
-        // Clone any referenced PDF files so deleting one note never breaks its copy
-        val clonedPathMap = mutableMapOf<String, String>()
+        // Clone referenced PDF and image files so deleting one note never breaks its copy
+        val clonedPdfMap = mutableMapOf<String, String>()
+        val clonedImgMap = mutableMapOf<String, String>()
         val safePages = document.pages.ifEmpty { listOf(NotePage()) }.map { page ->
-            val srcPath = page.pdfFilePath
-            if (srcPath != null) {
-                val clonedPath = clonedPathMap.getOrPut(srcPath) {
-                    PdfPageManager.duplicatePdfFile(context, srcPath) ?: srcPath
+            val srcPdf = page.pdfFilePath
+            val updatedPdf = if (srcPdf != null) {
+                clonedPdfMap.getOrPut(srcPdf) {
+                    PdfPageManager.duplicatePdfFile(context, srcPdf) ?: srcPdf
                 }
-                page.copy(pdfFilePath = clonedPath)
             } else {
-                page
+                null
             }
+            val updatedImages = page.images.map { img ->
+                val clonedImg = clonedImgMap.getOrPut(img.filePath) {
+                    PageImageManager.duplicateImageFile(context, img.filePath) ?: img.filePath
+                }
+                img.copy(filePath = clonedImg)
+            }
+            page.copy(pdfFilePath = updatedPdf, images = updatedImages)
         }
 
         val entity = NoteEntity(
@@ -191,6 +203,9 @@ class NoteRepository(
             val pages = StrokeSerializer.deserializePages(raw)
             pages.mapNotNull { it.pdfFilePath }.distinct().forEach { pdfPath ->
                 runCatching { File(pdfPath).delete() }
+            }
+            pages.flatMap { it.images }.map { it.filePath }.distinct().forEach { imgPath ->
+                runCatching { File(imgPath).delete() }
             }
         }
     }

@@ -23,11 +23,22 @@ data class NoteTextItem(
     val maxWidth: Float = 760f,
 )
 
+@Serializable
+data class NoteImageItem(
+    val id: String = UUID.randomUUID().toString(),
+    val filePath: String,
+    val x: Float,
+    val y: Float,
+    val width: Float,
+    val height: Float,
+)
+
 data class NotePage(
     val id: String = UUID.randomUUID().toString(),
     val paperStyle: PaperStyle = PaperStyle.BLANK,
     val strokes: List<Stroke> = emptyList(),
     val texts: List<NoteTextItem> = emptyList(),
+    val images: List<NoteImageItem> = emptyList(),
     val pdfFilePath: String? = null,
     val pdfPageIndex: Int? = null,
 ) {

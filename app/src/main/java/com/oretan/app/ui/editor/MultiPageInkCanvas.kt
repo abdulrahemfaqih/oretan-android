@@ -47,11 +47,14 @@ import androidx.ink.brush.StockBrushes
 import androidx.ink.brush.TextureBitmapStore
 import androidx.ink.rendering.android.canvas.CanvasStrokeRenderer
 import androidx.ink.strokes.Stroke
+import com.oretan.app.data.NoteImageItem
 import com.oretan.app.data.NotePage
 import com.oretan.app.data.NoteTextItem
 import com.oretan.app.data.PaperStyle
 import com.oretan.app.ink.CanvasViewport
 import com.oretan.app.ink.HighResPdfTile
+import com.oretan.app.ink.PageImageBitmapCache
+import com.oretan.app.ink.PageImageManager
 import com.oretan.app.ink.PageMetrics
 import com.oretan.app.ink.PageTextRenderer
 import com.oretan.app.ink.PaperBackgroundDrawer
@@ -87,6 +90,8 @@ fun MultiPageInkCanvas(
     isTextMode: Boolean,
     eraserRadiusWorld: Float,
     isInkHidden: Boolean,
+    selectedImagePageIndex: Int?,
+    selectedImageId: String?,
     onStrokesAdded: (List<Pair<Int, Stroke>>) -> Unit,
     onEraseStart: (Float, Float) -> Unit,
     onEraseMove: (Float, Float) -> Unit,
@@ -95,20 +100,27 @@ fun MultiPageInkCanvas(
     onTapExistingText: (pageIndex: Int, item: NoteTextItem) -> Unit,
     onMoveTextLive: (pageIndex: Int, itemId: String, newX: Float, newY: Float) -> Unit,
     onCommitTextMove: () -> Unit,
+    onSelectImage: (pageIndex: Int, itemId: String) -> Unit,
+    onClearImageSelection: () -> Unit,
+    onTransformImageLive: (pageIndex: Int, itemId: String, newX: Float, newY: Float, newW: Float, newH: Float) -> Unit,
+    onCommitImageTransform: () -> Unit,
     onCanvasInteraction: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val textureStore = remember { TextureBitmapStore { null } }
     val strokeRenderer = remember(textureStore) { CanvasStrokeRenderer.create(textureStore) }
     val pdfCache = remember { PdfPageBitmapCache() }
+    val imageCache = remember { PageImageBitmapCache() }
     val coroutineScope = rememberCoroutineScope()
 
     var pdfRenderVersion by remember { mutableIntStateOf(0) }
+    var imageLoadVersion by remember { mutableIntStateOf(0) }
     var highResTiles by remember { mutableStateOf<List<HighResPdfTile>>(emptyList()) }
 
     DisposableEffect(Unit) {
         onDispose {
             pdfCache.clear()
+            imageCache.clear()
             highResTiles.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
             highResTiles = emptyList()
         }
@@ -118,6 +130,7 @@ fun MultiPageInkCanvas(
     val pageMatrix = remember { AndroidMatrix() }
     val pdfDestRect = remember { RectF() }
     val tileDestRect = remember { RectF() }
+    val imageDestRect = remember { RectF() }
     val pdfBitmapPaint = remember {
         android.graphics.Paint(
             android.graphics.Paint.FILTER_BITMAP_FLAG or android.graphics.Paint.ANTI_ALIAS_FLAG,
@@ -263,6 +276,8 @@ fun MultiPageInkCanvas(
     var draggingTextId by remember { mutableStateOf<String?>(null) }
 
     val latestPages by rememberUpdatedState(pages)
+    val latestSelectedImagePageIndex by rememberUpdatedState(selectedImagePageIndex)
+    val latestSelectedImageId by rememberUpdatedState(selectedImageId)
     val latestOnStrokesAdded by rememberUpdatedState(onStrokesAdded)
     val latestOnEraseStart by rememberUpdatedState(onEraseStart)
     val latestOnEraseMove by rememberUpdatedState(onEraseMove)
@@ -271,6 +286,10 @@ fun MultiPageInkCanvas(
     val latestOnTapExistingText by rememberUpdatedState(onTapExistingText)
     val latestOnMoveTextLive by rememberUpdatedState(onMoveTextLive)
     val latestOnCommitTextMove by rememberUpdatedState(onCommitTextMove)
+    val latestOnSelectImage by rememberUpdatedState(onSelectImage)
+    val latestOnClearImageSelection by rememberUpdatedState(onClearImageSelection)
+    val latestOnTransformImageLive by rememberUpdatedState(onTransformImageLive)
+    val latestOnCommitImageTransform by rememberUpdatedState(onCommitImageTransform)
     val latestOnInteraction by rememberUpdatedState(onCanvasInteraction)
 
     Box(
@@ -292,10 +311,12 @@ fun MultiPageInkCanvas(
                 }
             },
     ) {
-        // Layer 1: Multi-page white paper / PDF sheets + Dry ink strokes (Draw-phase only on pan/zoom!)
+        // Layer 1: Multi-page white paper / PDF sheets + images + dry ink + texts (Draw-phase only on pan/zoom!)
         Canvas(modifier = Modifier.fillMaxSize()) {
             @Suppress("UNUSED_VARIABLE")
             val currentPdfVersion = pdfRenderVersion
+            @Suppress("UNUSED_VARIABLE")
+            val currentImageVersion = imageLoadVersion
             val tiles = highResTiles
 
             // Reading viewportState.value ONLY inside Canvas draw scope skips Composition & Layout!
@@ -383,6 +404,30 @@ fun MultiPageInkCanvas(
                     }
                 }
 
+                // Inserted question images (drawn BELOW ink so user can write/highlight directly on top,
+                // and kept visible even when hiding handwritten ink)
+                if (page.images.isNotEmpty()) {
+                    nativeCanvas.withSave {
+                        clipRect(leftScreenX, topScreenY, rightScreenX, bottomScreenY)
+                        withMatrix(matrix) {
+                            page.images.fastForEach { imgItem ->
+                                val bmp = imageCache.get(imgItem.filePath)
+                                if (bmp == null) {
+                                    imageCache.requestLoad(imgItem.filePath, coroutineScope) {
+                                        imageLoadVersion++
+                                    }
+                                }
+                                PageImageManager.drawImageItem(
+                                    canvas = this,
+                                    item = imgItem,
+                                    bitmap = bmp,
+                                    dstRect = imageDestRect,
+                                )
+                            }
+                        }
+                    }
+                }
+
                 // Dry strokes + synchronous same-frame pending strokes
                 if (!isInkHidden) {
                     val extraPending = pendingStrokes
@@ -443,6 +488,24 @@ fun MultiPageInkCanvas(
                         }
                     }
                 }
+
+                // Draw active image selection frame + resize handle ON TOP of strokes/texts
+                if (selectedImagePageIndex == pageIndex && selectedImageId != null) {
+                    val selImg = page.images.firstOrNull { it.id == selectedImageId }
+                    if (selImg != null) {
+                        nativeCanvas.withSave {
+                            clipRect(leftScreenX, topScreenY, rightScreenX, bottomScreenY)
+                            withMatrix(matrix) {
+                                PageImageManager.drawSelectionOverlay(
+                                    canvas = this,
+                                    item = selImg,
+                                    dstRect = imageDestRect,
+                                    zoom = vp.zoom,
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             // Visual eraser ring while dragging eraser
@@ -463,8 +526,155 @@ fun MultiPageInkCanvas(
             }
         }
 
-        // Layer 2: Eraser OR Text Tap/Drag OR Wet ink (`InProgressStrokes`)
-        if (isEraserMode) {
+        // Layer 2: Active Image Move/Resize OR Eraser OR Text Tap/Drag OR Wet ink (`InProgressStrokes`)
+        if (selectedImageId != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            var gestureStarted = false
+                            var canceledByMultiTouch = false
+                            var dragMode = 0 // 0 = none, 1 = move, 2 = resize
+                            var activePageIdx = -1
+                            var activeImageId: String? = null
+                            var grabOffsetX = 0f
+                            var grabOffsetY = 0f
+                            var moveWidth = 0f
+                            var moveHeight = 0f
+                            var resizeAnchorX = 0f
+                            var resizeAnchorY = 0f
+                            var resizeAspect = 1f
+                            var resizeRightOffset = 0f
+                            var resizeBottomOffset = 0f
+                            var tappedOtherImage: Pair<Int, String>? = null
+                            var tappedOutside = false
+
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Main)
+                                val pressed = event.changes.filter { it.pressed }
+
+                                if (pressed.isEmpty()) {
+                                    if (dragMode != 0) {
+                                        latestOnCommitImageTransform()
+                                    } else if (!canceledByMultiTouch && gestureStarted) {
+                                        val other = tappedOtherImage
+                                        if (other != null) {
+                                            latestOnSelectImage(other.first, other.second)
+                                        } else if (tappedOutside) {
+                                            latestOnClearImageSelection()
+                                        }
+                                    }
+                                    break
+                                }
+
+                                if (pressed.size >= 2) {
+                                    canceledByMultiTouch = true
+                                    if (dragMode != 0) {
+                                        dragMode = 0
+                                        latestOnCommitImageTransform()
+                                    }
+                                    continue
+                                }
+
+                                val change = pressed.first()
+                                if (change.isConsumed || canceledByMultiTouch) continue
+
+                                val vp = viewportState.value
+                                val worldX = vp.screenToWorldX(change.position.x)
+                                val worldY = vp.screenToWorldY(change.position.y)
+
+                                if (!gestureStarted) {
+                                    gestureStarted = true
+                                    latestOnInteraction()
+                                    val selPageIdx = latestSelectedImagePageIndex
+                                    val selId = latestSelectedImageId
+                                    val selImg = if (selPageIdx != null && selId != null) {
+                                        latestPages.getOrNull(selPageIdx)?.images?.firstOrNull { it.id == selId }
+                                    } else {
+                                        null
+                                    }
+
+                                    if (selPageIdx != null && selImg != null) {
+                                        val pageLocalY = worldY - PageMetrics.pageTopWorld(selPageIdx)
+                                        val handleHitRadius = (46f / vp.zoom).coerceIn(18f, 56f)
+                                        val boxPadding = (16f / vp.zoom).coerceIn(8f, 22f)
+
+                                        if (PageImageManager.isOnResizeHandle(selImg, worldX, pageLocalY, handleHitRadius)) {
+                                            dragMode = 2
+                                            activePageIdx = selPageIdx
+                                            activeImageId = selImg.id
+                                            resizeAnchorX = selImg.x
+                                            resizeAnchorY = selImg.y
+                                            resizeAspect = (selImg.height / selImg.width.coerceAtLeast(1f))
+                                                .coerceIn(0.15f, 6.0f)
+                                            resizeRightOffset = (selImg.x + selImg.width) - worldX
+                                            resizeBottomOffset = (selImg.y + selImg.height) - pageLocalY
+                                        } else if (PageImageManager.hitTest(listOf(selImg), worldX, pageLocalY, boxPadding) != null) {
+                                            dragMode = 1
+                                            activePageIdx = selPageIdx
+                                            activeImageId = selImg.id
+                                            grabOffsetX = worldX - selImg.x
+                                            grabOffsetY = pageLocalY - selImg.y
+                                            moveWidth = selImg.width
+                                            moveHeight = selImg.height
+                                        } else {
+                                            // Check if user tapped a different image on the tapped page
+                                            val tapPageIdx = PageMetrics.pageIndexForWorldY(worldY, latestPages.size)
+                                            val tapPage = latestPages.getOrNull(tapPageIdx)
+                                            val tapLocalY = worldY - PageMetrics.pageTopWorld(tapPageIdx)
+                                            val other = tapPage?.let {
+                                                PageImageManager.hitTest(it.images, worldX, tapLocalY, boxPadding)
+                                            }
+                                            if (other != null) {
+                                                tappedOtherImage = Pair(tapPageIdx, other.id)
+                                            } else {
+                                                tappedOutside = true
+                                            }
+                                        }
+                                    } else {
+                                        tappedOutside = true
+                                    }
+                                    change.consume()
+                                } else {
+                                    val imgId = activeImageId
+                                    if (activePageIdx >= 0 && imgId != null) {
+                                        val pageLocalY = worldY - PageMetrics.pageTopWorld(activePageIdx)
+                                        if (dragMode == 1) {
+                                            latestOnTransformImageLive(
+                                                activePageIdx,
+                                                imgId,
+                                                worldX - grabOffsetX,
+                                                pageLocalY - grabOffsetY,
+                                                moveWidth,
+                                                moveHeight,
+                                            )
+                                        } else if (dragMode == 2) {
+                                            val targetW = (worldX + resizeRightOffset) - resizeAnchorX
+                                            val targetH = (pageLocalY + resizeBottomOffset) - resizeAnchorY
+                                            val blendedW = (targetW + targetH / resizeAspect) * 0.5f
+                                            val maxWByWidth = (PageMetrics.PAGE_WIDTH - resizeAnchorX - 8f).coerceAtLeast(90f)
+                                            val maxWByHeight = ((PageMetrics.PAGE_HEIGHT - resizeAnchorY - 8f) / resizeAspect)
+                                                .coerceAtLeast(90f)
+                                            val clampedW = blendedW.coerceIn(90f, minOf(maxWByWidth, maxWByHeight))
+                                            val clampedH = clampedW * resizeAspect
+                                            latestOnTransformImageLive(
+                                                activePageIdx,
+                                                imgId,
+                                                resizeAnchorX,
+                                                resizeAnchorY,
+                                                clampedW,
+                                                clampedH,
+                                            )
+                                        }
+                                    }
+                                    change.consume()
+                                }
+                            }
+                        }
+                    },
+            )
+        } else if (isEraserMode) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -518,6 +728,7 @@ fun MultiPageInkCanvas(
                             var downScreenPos: Offset? = null
                             var hitPageIndex = -1
                             var hitItem: NoteTextItem? = null
+                            var hitImage: NoteImageItem? = null
                             var grabOffsetX = 0f
                             var grabOffsetY = 0f
                             var isDraggingText = false
@@ -534,8 +745,11 @@ fun MultiPageInkCanvas(
                                             latestOnCommitTextMove()
                                         } else {
                                             val targetItem = hitItem
+                                            val targetImg = hitImage
                                             if (targetItem != null && hitPageIndex >= 0) {
                                                 latestOnTapExistingText(hitPageIndex, targetItem)
+                                            } else if (targetImg != null && hitPageIndex >= 0) {
+                                                latestOnSelectImage(hitPageIndex, targetImg.id)
                                             } else if (hitPageIndex >= 0) {
                                                 val vp = viewportState.value
                                                 val tapWorldX = vp.screenToWorldX(downScreenPos.x)
@@ -590,6 +804,13 @@ fun MultiPageInkCanvas(
                                         if (found != null) {
                                             grabOffsetX = worldX - found.x
                                             grabOffsetY = pageLocalY - found.y
+                                        } else {
+                                            hitImage = PageImageManager.hitTest(
+                                                items = page.images,
+                                                pageX = worldX,
+                                                pageY = pageLocalY,
+                                                touchPadding = (14f / vp.zoom).coerceIn(6f, 20f),
+                                            )
                                         }
                                     }
                                     change.consume()

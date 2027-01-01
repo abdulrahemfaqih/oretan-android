@@ -69,6 +69,14 @@ object InkExporter {
             }
         }
 
+        if (page.images.isNotEmpty()) {
+            canvas.withMatrix(matrix) {
+                page.images.forEach { imageItem ->
+                    PageImageManager.drawImageForExport(this, imageItem)
+                }
+            }
+        }
+
         if (!includeInk) return
 
         if (page.strokes.isNotEmpty()) {

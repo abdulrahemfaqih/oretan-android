@@ -37,6 +37,7 @@ import androidx.compose.material.icons.automirrored.outlined.NoteAdd
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.BorderColor
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -150,8 +151,12 @@ fun EditorScreen(
     var textDialogRequest by remember { mutableStateOf<TextDialogRequest?>(null) }
 
     val handleExit = {
-        viewModel.saveNow(showToast = false) {
-            onNavigateBack()
+        if (uiState.selectedImageId != null) {
+            viewModel.clearImageSelection()
+        } else {
+            viewModel.saveNow(showToast = false) {
+                onNavigateBack()
+            }
         }
     }
 
@@ -193,6 +198,28 @@ fun EditorScreen(
         }
     }
 
+    val imageInsertLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent(),
+    ) { uri ->
+        if (uri != null) {
+            activePopover = ActivePopover.NONE
+            val vp = viewportState.value
+            val pageTop = PageMetrics.pageTopWorld(currentPageIndex)
+            val midWorldY = if (vp.viewportHeightPx > 0f) {
+                vp.screenToWorldY(vp.viewportHeightPx * 0.44f)
+            } else {
+                pageTop + PageMetrics.PAGE_HEIGHT * 0.35f
+            }
+            val visibleCenterY = (midWorldY - pageTop)
+                .coerceIn(120f, PageMetrics.PAGE_HEIGHT - 120f)
+            viewModel.insertImage(
+                uri = uri,
+                targetPageIndex = currentPageIndex,
+                visibleCenterYCanonical = visibleCenterY,
+            )
+        }
+    }
+
     Scaffold(
         containerColor = OretanColors.CanvasBackdrop,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -211,7 +238,11 @@ fun EditorScreen(
                 isZoomed = isZoomed,
                 isCurrentPagePdf = isCurrentPagePdf,
                 isInkHidden = uiState.isInkHidden,
-                onBackClick = handleExit,
+                onBackClick = {
+                    viewModel.saveNow(showToast = false) {
+                        onNavigateBack()
+                    }
+                },
                 onTitleClick = { showRenameDialog = true },
                 onSaveClick = { viewModel.saveNow(showToast = true) },
                 showMenu = showOverflowMenu,
@@ -224,6 +255,10 @@ fun EditorScreen(
                 onInsertPdfClick = {
                     showOverflowMenu = false
                     pdfInsertLauncher.launch(arrayOf("application/pdf"))
+                },
+                onInsertImageClick = {
+                    showOverflowMenu = false
+                    imageInsertLauncher.launch("image/*")
                 },
                 onToggleInkVisibility = {
                     showOverflowMenu = false
@@ -285,6 +320,8 @@ fun EditorScreen(
                     isTextMode = uiState.toolConfig.activeTool == ToolMode.TEXT,
                     eraserRadiusWorld = uiState.toolConfig.eraserRadius,
                     isInkHidden = uiState.isInkHidden,
+                    selectedImagePageIndex = uiState.selectedImagePageIndex,
+                    selectedImageId = uiState.selectedImageId,
                     onStrokesAdded = { viewModel.onStrokesAdded(it) },
                     onEraseStart = { x, y -> viewModel.startErase(x, y) },
                     onEraseMove = { x, y -> viewModel.eraseAt(x, y) },
@@ -299,6 +336,15 @@ fun EditorScreen(
                         viewModel.moveTextItemLive(pageIdx, itemId, nx, ny)
                     },
                     onCommitTextMove = { viewModel.commitTextMove() },
+                    onSelectImage = { pageIdx, itemId ->
+                        activePopover = ActivePopover.NONE
+                        viewModel.selectImage(pageIdx, itemId)
+                    },
+                    onClearImageSelection = { viewModel.clearImageSelection() },
+                    onTransformImageLive = { pageIdx, itemId, nx, ny, nw, nh ->
+                        viewModel.transformImageLive(pageIdx, itemId, nx, ny, nw, nh)
+                    },
+                    onCommitImageTransform = { viewModel.commitImageTransform() },
                     onCanvasInteraction = {
                         if (activePopover != ActivePopover.NONE) {
                             activePopover = ActivePopover.NONE
@@ -315,9 +361,86 @@ fun EditorScreen(
                     modifier = Modifier.fillMaxSize(),
                 )
 
+                // Compact floating action bar ONLY when an image is actively selected for move/resize
+                AnimatedVisibility(
+                    visible = uiState.selectedImageId != null,
+                    enter = fadeIn() + slideInVertically { it / 2 },
+                    exit = fadeOut() + slideOutVertically { it / 2 },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(
+                            bottom = if (isToolbarVisible) 92.dp else 22.dp,
+                            start = 16.dp,
+                            end = 16.dp,
+                        ),
+                ) {
+                    Surface(
+                        color = OretanColors.SurfaceElevated,
+                        shape = RoundedCornerShape(28.dp),
+                        border = BorderStroke(1.dp, OretanColors.BorderSubtle),
+                        shadowElevation = 8.dp,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 14.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "Atur gambar",
+                                color = OretanColors.TextSecondary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            TextButton(
+                                onClick = { viewModel.deleteSelectedImage() },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.DeleteOutline,
+                                    contentDescription = "Hapus gambar",
+                                    tint = OretanColors.Danger,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Hapus",
+                                    color = OretanColors.Danger,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                            Surface(
+                                onClick = { viewModel.clearImageSelection() },
+                                color = OretanColors.PillLight,
+                                shape = RoundedCornerShape(20.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = "Selesai atur gambar",
+                                        tint = OretanColors.PillLightText,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = "Selesai",
+                                        color = OretanColors.PillLightText,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Subtle small floating button in bottom-right corner when toolbar is hidden
                 AnimatedVisibility(
-                    visible = !isToolbarVisible,
+                    visible = !isToolbarVisible && uiState.selectedImageId == null,
                     enter = fadeIn(),
                     exit = fadeOut(),
                     modifier = Modifier
@@ -346,7 +469,7 @@ fun EditorScreen(
 
                 // Quick "+ Kertas" floating button — inserts blank scratch sheet right after active page
                 AnimatedVisibility(
-                    visible = isToolbarVisible,
+                    visible = isToolbarVisible && uiState.selectedImageId == null,
                     enter = fadeIn() + slideInVertically { it / 2 },
                     exit = fadeOut() + slideOutVertically { it / 2 },
                     modifier = Modifier
@@ -387,7 +510,7 @@ fun EditorScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         AnimatedVisibility(
-                            visible = activePopover != ActivePopover.NONE,
+                            visible = activePopover != ActivePopover.NONE && uiState.selectedImageId == null,
                             enter = fadeIn() + slideInVertically { it / 3 },
                             exit = fadeOut() + slideOutVertically { it / 3 },
                         ) {
@@ -588,6 +711,7 @@ private fun EditorTopBar(
     canDeletePage: Boolean,
     onAddBlankPage: () -> Unit,
     onInsertPdfClick: () -> Unit,
+    onInsertImageClick: () -> Unit,
     onToggleInkVisibility: () -> Unit,
     onResetZoom: () -> Unit,
     onPaperStyleClick: () -> Unit,
@@ -689,6 +813,13 @@ private fun EditorTopBar(
                             Icon(Icons.Outlined.UploadFile, null, tint = OretanColors.TextPrimary)
                         },
                         onClick = onInsertPdfClick,
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Sisipkan gambar", color = OretanColors.TextPrimary) },
+                        leadingIcon = {
+                            Icon(Icons.Outlined.AddPhotoAlternate, null, tint = OretanColors.TextPrimary)
+                        },
+                        onClick = onInsertImageClick,
                     )
                     DropdownMenuItem(
                         text = {

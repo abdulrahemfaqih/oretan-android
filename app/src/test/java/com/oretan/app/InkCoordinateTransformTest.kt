@@ -142,4 +142,29 @@ class InkCoordinateTransformTest {
         assertEquals(1, decoded[0].texts.size)
         assertEquals(textItem, decoded[0].texts[0])
     }
+
+    @Test
+    fun imageItemSerializationRoundTripPreservesBounds() {
+        val imgItem = com.oretan.app.data.NoteImageItem(
+            id = "img-1",
+            filePath = "/data/user/0/com.oretan.app/files/images/img_soal_1.webp",
+            x = 36f,
+            y = 140f,
+            width = 460f,
+            height = 310f,
+        )
+        val pages = listOf(
+            com.oretan.app.data.NotePage(
+                id = "p-img",
+                images = listOf(imgItem),
+            ),
+        )
+
+        val raw = com.oretan.app.data.StrokeSerializer.serializePages(pages)
+        val decoded = com.oretan.app.data.StrokeSerializer.deserializePages(raw)
+
+        assertEquals(1, decoded.size)
+        assertEquals(1, decoded[0].images.size)
+        assertEquals(imgItem, decoded[0].images[0])
+    }
 }

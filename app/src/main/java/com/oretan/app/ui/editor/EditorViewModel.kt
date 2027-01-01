@@ -15,6 +15,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.oretan.app.data.NoteDocument
+import com.oretan.app.data.NoteImageItem
 import com.oretan.app.data.NotePage
 import com.oretan.app.data.NoteRepository
 import com.oretan.app.data.NoteTextItem
@@ -40,6 +41,8 @@ data class EditorUiState(
     val title: String = "Kertas Kosong",
     val pages: List<NotePage> = listOf(NotePage()),
     val toolConfig: ToolConfig = ToolConfig(),
+    val selectedImagePageIndex: Int? = null,
+    val selectedImageId: String? = null,
     val isInkHidden: Boolean = false,
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
@@ -148,6 +151,8 @@ class EditorViewModel(
         _uiState.update {
             it.copy(
                 pages = snapshot,
+                selectedImagePageIndex = null,
+                selectedImageId = null,
                 canUndo = historyIndex > 0,
                 canRedo = historyIndex < history.size - 1,
             )
@@ -162,6 +167,8 @@ class EditorViewModel(
         _uiState.update {
             it.copy(
                 pages = snapshot,
+                selectedImagePageIndex = null,
+                selectedImageId = null,
                 canUndo = historyIndex > 0,
                 canRedo = historyIndex < history.size - 1,
             )
@@ -175,6 +182,8 @@ class EditorViewModel(
             _activeBrush.value = updated.buildActiveBrush()
             state.copy(
                 toolConfig = updated,
+                selectedImagePageIndex = null,
+                selectedImageId = null,
                 isInkHidden = false, // Automatically show ink when picking a drawing tool
             )
         }
@@ -494,13 +503,163 @@ class EditorViewModel(
         }
     }
 
+    private var transformedImageDuringDrag = false
+
+    fun insertImage(
+        uri: Uri,
+        targetPageIndex: Int,
+        visibleCenterYCanonical: Float,
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSaving = true) }
+            runCatching {
+                repository.importImage(uri)
+            }.onSuccess { imported ->
+                val currentPages = _uiState.value.pages
+                val pageIdx = targetPageIndex.coerceIn(0, currentPages.lastIndex.coerceAtLeast(0))
+                if (pageIdx in currentPages.indices) {
+                    val aspect = imported.pixelHeight.toFloat() / imported.pixelWidth.coerceAtLeast(1)
+                    // Default ~46% page width on the left side so user has immediate room beside it to answer
+                    var boxW = 460f
+                    var boxH = boxW * aspect
+                    if (boxH > 760f) {
+                        boxH = 760f
+                        boxW = (boxH / aspect).coerceIn(140f, 820f)
+                    }
+                    val startX = 36f
+                    val startY = (visibleCenterYCanonical - boxH * 0.5f)
+                        .coerceIn(36f, (PageMetrics.PAGE_HEIGHT - boxH - 36f).coerceAtLeast(36f))
+
+                    val newItem = NoteImageItem(
+                        filePath = imported.filePath,
+                        x = startX,
+                        y = startY,
+                        width = boxW,
+                        height = boxH,
+                    )
+                    val newPages = currentPages.mapIndexed { idx, page ->
+                        if (idx == pageIdx) page.copy(images = page.images + newItem) else page
+                    }
+                    pushHistory(newPages)
+                    _uiState.update {
+                        it.copy(
+                            selectedImagePageIndex = pageIdx,
+                            selectedImageId = newItem.id,
+                            isInkHidden = false,
+                        )
+                    }
+                    _events.tryEmit(
+                        EditorEvent.ShowMessage("Gambar disisipkan — geser atau tarik sudut kanan bawah untuk atur ukuran"),
+                    )
+                }
+            }.onFailure { err ->
+                _events.tryEmit(
+                    EditorEvent.ShowMessage(err.message ?: "Gagal menyisipkan gambar"),
+                )
+            }
+            _uiState.update { it.copy(isSaving = false) }
+        }
+    }
+
+    fun selectImage(pageIndex: Int, itemId: String) {
+        _uiState.update {
+            it.copy(
+                selectedImagePageIndex = pageIndex,
+                selectedImageId = itemId,
+            )
+        }
+    }
+
+    fun clearImageSelection() {
+        if (_uiState.value.selectedImageId != null) {
+            _uiState.update {
+                it.copy(
+                    selectedImagePageIndex = null,
+                    selectedImageId = null,
+                )
+            }
+        }
+    }
+
+    fun transformImageLive(
+        pageIndex: Int,
+        itemId: String,
+        newX: Float,
+        newY: Float,
+        newWidth: Float,
+        newHeight: Float,
+    ) {
+        val currentPages = _uiState.value.pages
+        if (pageIndex !in currentPages.indices) return
+        val safeW = newWidth.coerceIn(90f, PageMetrics.PAGE_WIDTH - 24f)
+        val safeH = newHeight.coerceIn(70f, PageMetrics.PAGE_HEIGHT - 24f)
+        val safeX = newX.coerceIn(8f, (PageMetrics.PAGE_WIDTH - safeW - 8f).coerceAtLeast(8f))
+        val safeY = newY.coerceIn(8f, (PageMetrics.PAGE_HEIGHT - safeH - 8f).coerceAtLeast(8f))
+
+        val updated = currentPages.mapIndexed { idx, page ->
+            if (idx == pageIndex) {
+                page.copy(
+                    images = page.images.map { img ->
+                        if (img.id == itemId) {
+                            img.copy(x = safeX, y = safeY, width = safeW, height = safeH)
+                        } else {
+                            img
+                        }
+                    },
+                )
+            } else {
+                page
+            }
+        }
+        transformedImageDuringDrag = true
+        _uiState.update { it.copy(pages = updated) }
+    }
+
+    fun commitImageTransform() {
+        if (transformedImageDuringDrag) {
+            transformedImageDuringDrag = false
+            pushHistory(_uiState.value.pages)
+        }
+    }
+
+    fun deleteSelectedImage() {
+        val pageIdx = _uiState.value.selectedImagePageIndex ?: return
+        val itemId = _uiState.value.selectedImageId ?: return
+        val currentPages = _uiState.value.pages
+        if (pageIdx !in currentPages.indices) return
+        val target = currentPages[pageIdx]
+        val remaining = target.images.filterNot { it.id == itemId }
+        if (remaining.size == target.images.size) return
+
+        val newPages = currentPages.mapIndexed { idx, page ->
+            if (idx == pageIdx) page.copy(images = remaining) else page
+        }
+        _uiState.update {
+            it.copy(
+                selectedImagePageIndex = null,
+                selectedImageId = null,
+            )
+        }
+        pushHistory(newPages)
+    }
+
     fun clearPage(pageIndex: Int) {
         val currentPages = _uiState.value.pages
         if (pageIndex !in currentPages.indices) return
         val target = currentPages[pageIndex]
-        if (target.strokes.isEmpty() && target.texts.isEmpty()) return
+        if (target.strokes.isEmpty() && target.texts.isEmpty() && target.images.isEmpty()) return
         val newPages = currentPages.mapIndexed { idx, page ->
-            if (idx == pageIndex) page.copy(strokes = emptyList(), texts = emptyList()) else page
+            if (idx == pageIndex) {
+                page.copy(strokes = emptyList(), texts = emptyList(), images = emptyList())
+            } else {
+                page
+            }
+        }
+        _uiState.update {
+            it.copy(
+                selectedImagePageIndex = null,
+                selectedImageId = null,
+            )
         }
         pushHistory(newPages)
         _events.tryEmit(EditorEvent.ShowMessage("Halaman ${pageIndex + 1} dibersihkan"))
